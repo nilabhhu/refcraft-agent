@@ -7,7 +7,9 @@ from refcraft.builders.base import (
     build_css_tokens,
     ensure_tokens_in_html,
     format_critique_patch,
+    generate_content_with_retry,
     get_genai_client,
+    redact_sensitive_text,
     resolve_gemini_model,
     strip_code_fences,
 )
@@ -26,7 +28,9 @@ __all__ = [
     "build_web",
     "ensure_tokens_in_html",
     "format_critique_patch",
+    "generate_content_with_retry",
     "get_genai_client",
+    "redact_sensitive_text",
     "resolve_gemini_model",
     "strip_code_fences",
 ]

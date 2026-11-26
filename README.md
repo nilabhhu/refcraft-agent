@@ -67,14 +67,22 @@ Edit `.env` (gitignored and local-only):
 
 ```env
 GEMINI_API_KEY=your_gemini_api_key_here
-GEMINI_MODEL=gemini-2.5-flash
-GEMINI_CRITIC_MODEL=gemini-2.5-pro
+GEMINI_MODEL=gemini-4-hydrogen
+# Set GEMINI_CRITIC_MODEL=gemini-4-argon (or gemini-4-neon) on Paid Tier for stronger critique reasoning.
+GEMINI_CRITIC_MODEL=gemini-4-hydrogen
 TAVILY_API_KEY=
 SERPER_API_KEY=
 REFCRAFT_HTTP_TOKEN=
+REFCRAFT_ALLOW_LOCAL_REFS=0
 ```
 
 `TAVILY_API_KEY` and `SERPER_API_KEY` are optional—when omitted, RefCraft uses `ddgs` search automatically.
+
+### 3. Free Tier Resilience & Privacy Notes
+
+- **Rate-Limit Resilience:** RefCraft uses `gemini-4-hydrogen` by default for Free Tier compatibility, automatically retries transient `429` / `503` Gemini responses with exponential backoff + jitter, and falls back to `GEMINI_MODEL` (`gemini-4-hydrogen`) if a custom `GEMINI_CRITIC_MODEL` (such as `gemini-4-argon`) hits Free Tier quota caps (`limit: 0` / `429`). You can also pass `--max-rounds 1`.
+- **Free Tier vs. Paid Tier Privacy:** Under Google's Gemini API *Unpaid Services* (Free Tier) terms, prompts, screenshots, and responses may be used to improve Google products and reviewed by human annotators; do not send confidential or proprietary data on an unpaid key. Linking a Cloud Billing account transitions usage to *Paid Services* data-governance terms.
+- **Built-in Input & Device Guards:** RefCraft scrubs accidental API keys, `Bearer` tokens, and user-home directory paths (`%USERPROFILE%`) before calling Gemini, keeps Android `adb` device capture strictly opt-in (`--include-adb`), blocks out-of-repo local file paths in MCP mode unless `REFCRAFT_ALLOW_LOCAL_REFS=1` is set, and requires `REFCRAFT_HTTP_TOKEN` whenever binding `serve-mcp` to a non-loopback host.
 
 ---
 

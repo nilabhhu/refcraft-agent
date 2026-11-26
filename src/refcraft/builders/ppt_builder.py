@@ -16,8 +16,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from refcraft.builders.base import (
     format_critique_patch,
+    generate_content_with_retry,
     get_genai_client,
     primary_font_name,
+    redact_sensitive_text,
     resolve_gemini_model,
 )
 from refcraft.schemas import CritiqueResult, DesignSpec
@@ -282,10 +284,12 @@ def _build_ppt_prompt(
     critique_patch = format_critique_patch(critique_feedback)
     critique_section = f"\n\n{critique_patch}" if critique_patch else ""
 
+    safe_prompt = redact_sensitive_text(user_prompt.strip())
+
     return (
         "You are an executive presentation strategist creating a tight, zero-slop widescreen deck plan.\n"
         f"NICHE: {spec.niche}\n"
-        f"USER BRIEF: {user_prompt.strip()}\n"
+        f"USER BRIEF: {safe_prompt}\n"
         f"DESIRED CADENCE: {cadence}\n"
         f"ANTI-SLOP CONSTRAINTS:\n{anti_slop or '  - No generic filler bullets or buzzwords.'}\n\n"
         "SLIDE CONTENT RULES:\n"
@@ -712,7 +716,8 @@ def build_ppt(
     active_model = resolve_gemini_model(model)
     prompt = _build_ppt_prompt(user_prompt, spec, critique_feedback)
 
-    response = active_client.models.generate_content(
+    response = generate_content_with_retry(
+        active_client,
         model=active_model,
         contents=prompt,
         config=types.GenerateContentConfig(

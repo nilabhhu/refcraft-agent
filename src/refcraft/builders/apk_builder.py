@@ -12,7 +12,9 @@ from refcraft.builders.base import (
     build_css_tokens,
     ensure_tokens_in_html,
     format_critique_patch,
+    generate_content_with_retry,
     get_genai_client,
+    redact_sensitive_text,
     resolve_gemini_model,
     strip_code_fences,
 )
@@ -61,12 +63,14 @@ def _build_apk_prompt(
         f"outline={_to_compose_color_literal(p.border)}"
     )
 
+    safe_prompt = redact_sensitive_text(user_prompt.strip())
+
     return (
         "You are a senior Android Jetpack Compose UI architect and mobile design engineer.\n"
         "Generate a cohesive Material 3 Compose UI bundle AND an exact 390x844 mobile HTML preview mirror "
         "strictly locked to the DesignSpec below.\n\n"
         f"NICHE: {spec.niche}\n"
-        f"USER APP BRIEF: {user_prompt.strip()}\n"
+        f"USER APP BRIEF: {safe_prompt}\n"
         f"SCREEN CADENCE: {cadence}\n"
         f"COMPOSE COLOR TOKENS: {compose_colors}\n"
         f"TYPOGRAPHY: display={spec.typography.display_font} ({spec.typography.h1_size}), "
@@ -103,7 +107,8 @@ def build_apk(
     tokens_block = build_css_tokens(spec)
     prompt = _build_apk_prompt(user_prompt, spec, tokens_block, critique_feedback)
 
-    response = active_client.models.generate_content(
+    response = generate_content_with_retry(
+        active_client,
         model=active_model,
         contents=prompt,
         config=types.GenerateContentConfig(

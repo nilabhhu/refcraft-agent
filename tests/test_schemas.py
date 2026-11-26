@@ -212,16 +212,16 @@ def test_config_defaults_and_domain_allowlists(tmp_path: Path, monkeypatch: pyte
     env_file = tmp_path / ".env"
     env_file.write_text(
         "GEMINI_API_KEY=\n"
-        "GEMINI_MODEL=gemini-2.5-flash\n"
-        "GEMINI_CRITIC_MODEL=gemini-2.5-pro\n"
+        "GEMINI_MODEL=gemini-4-hydrogen\n"
+        "GEMINI_CRITIC_MODEL=gemini-4-hydrogen\n"
         "REFCRAFT_HTTP_TOKEN=secret-token-check\n",
         encoding="utf-8",
     )
 
     loaded: Settings = load_settings(env_file=env_file)
     assert loaded.GEMINI_API_KEY == ""
-    assert loaded.GEMINI_MODEL == "gemini-2.5-flash"
-    assert loaded.GEMINI_CRITIC_MODEL == "gemini-2.5-pro"
+    assert loaded.GEMINI_MODEL == "gemini-4-hydrogen"
+    assert loaded.GEMINI_CRITIC_MODEL == "gemini-4-hydrogen"
     assert loaded.REFCRAFT_HTTP_TOKEN == "secret-token-check"
     assert loaded.CACHE_DIR == Path("./cache")
     assert loaded.OUTPUT_DIR == Path("./outputs")

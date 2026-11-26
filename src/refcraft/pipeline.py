@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timezone
@@ -48,6 +49,7 @@ async def inspect_niche_references(
     user_prompt: str = "",
     custom_urls: list[str] | None = None,
     use_cache: bool = True,
+    include_adb: bool = False,
     out_dir: Path | None = None,
     client: genai.Client | None = None,
 ) -> tuple[list[ExtractedStyles], DesignSpec]:
@@ -57,7 +59,8 @@ async def inspect_niche_references(
         refs = load_cached_refs(target_format, niche)
 
     if refs is None:
-        search_hits = find_niche_references(
+        search_hits = await asyncio.to_thread(
+            find_niche_references,
             niche=niche,
             target_format=target_format,
             count=3,
@@ -71,8 +74,8 @@ async def inspect_niche_references(
         )
         refs = await capture_references(urls, target_format, capture_dir)
 
-        if target_format == "apk" and not custom_urls:
-            local_apk = capture_local_apk_screen(capture_dir / "local_apk")
+        if target_format == "apk" and include_adb and not custom_urls:
+            local_apk = await asyncio.to_thread(capture_local_apk_screen, capture_dir / "local_apk")
             if local_apk is not None:
                 refs.append(local_apk)
 
@@ -80,7 +83,8 @@ async def inspect_niche_references(
             save_cached_refs(target_format, niche, refs)
 
     brief = user_prompt.strip() or f"Design a reference-grounded {target_format} experience for {niche}."
-    spec = synthesize_design_spec(
+    spec = await asyncio.to_thread(
+        synthesize_design_spec,
         niche=niche,
         target_format=target_format,
         user_prompt=brief,
@@ -98,6 +102,7 @@ async def run_build_pipeline(
     custom_urls: list[str] | None = None,
     max_rounds: int = 2,
     use_cache: bool = True,
+    include_adb: bool = False,
     out_dir: Path | None = None,
     client: genai.Client | None = None,
 ) -> dict[str, Any]:
@@ -116,62 +121,78 @@ async def run_build_pipeline(
         user_prompt=user_prompt,
         custom_urls=custom_urls,
         use_cache=use_cache,
+        include_adb=include_adb,
         out_dir=run_dir,
         client=client,
     )
 
     critique_feedback: CritiqueResult | None = None
     rounds_report: list[dict[str, Any]] = []
-    artifact_path: Path | None = None
-    final_previews: list[Path] = []
+    last_good_artifact: Path | None = None
+    last_good_previews: list[Path] = []
+    last_good_critique: CritiqueResult | None = None
+    refinement_warning: str | None = None
 
     for round_idx in range(1, max_rounds + 1):
-        if target_format == "web":
-            artifact_path = build_web(
-                user_prompt,
-                spec,
-                run_dir,
-                critique_feedback=critique_feedback,
-                client=client,
-            )
-        elif target_format == "pdf":
-            artifact_path = await build_pdf(
-                user_prompt,
-                spec,
-                run_dir,
-                critique_feedback=critique_feedback,
-                client=client,
-            )
-        elif target_format == "ppt":
-            artifact_path = build_ppt(
-                user_prompt,
-                spec,
-                run_dir,
-                critique_feedback=critique_feedback,
-                client=client,
-            )
-        elif target_format == "apk":
-            artifact_path = build_apk(
-                user_prompt,
-                spec,
-                run_dir,
-                critique_feedback=critique_feedback,
-                client=client,
-            )
-        else:
-            raise ValueError(f"Unsupported target_format: {target_format!r}")
+        try:
+            if target_format == "web":
+                candidate_artifact = await asyncio.to_thread(
+                    build_web,
+                    user_prompt,
+                    spec,
+                    run_dir,
+                    critique_feedback=critique_feedback,
+                    client=client,
+                )
+            elif target_format == "pdf":
+                candidate_artifact = await build_pdf(
+                    user_prompt,
+                    spec,
+                    run_dir,
+                    critique_feedback=critique_feedback,
+                    client=client,
+                )
+            elif target_format == "ppt":
+                candidate_artifact = await asyncio.to_thread(
+                    build_ppt,
+                    user_prompt,
+                    spec,
+                    run_dir,
+                    critique_feedback=critique_feedback,
+                    client=client,
+                )
+            elif target_format == "apk":
+                candidate_artifact = await asyncio.to_thread(
+                    build_apk,
+                    user_prompt,
+                    spec,
+                    run_dir,
+                    critique_feedback=critique_feedback,
+                    client=client,
+                )
+            else:
+                raise ValueError(f"Unsupported target_format: {target_format!r}")
 
-        preview_dir = run_dir / f"round_{round_idx}_previews"
-        preview_pngs = await render_artifact_to_pngs(artifact_path, target_format, preview_dir)
-        final_previews = preview_pngs
+            preview_dir = run_dir / f"round_{round_idx}_previews"
+            preview_pngs = await render_artifact_to_pngs(candidate_artifact, target_format, preview_dir)
+            critique = await asyncio.to_thread(
+                critique_output,
+                preview_pngs,
+                refs,
+                spec,
+                user_prompt,
+                client=client,
+            )
+        except Exception as exc:
+            if round_idx > 1 and last_good_artifact is not None and last_good_critique is not None:
+                refinement_warning = f"Refinement round {round_idx} halted ({exc}); preserved round {round_idx - 1} output."
+                logger.warning(refinement_warning)
+                break
+            raise
 
-        critique = critique_output(
-            preview_pngs,
-            refs,
-            spec,
-            user_prompt,
-            client=client,
-        )
+        last_good_artifact = candidate_artifact
+        last_good_previews = preview_pngs
+        last_good_critique = critique
         rounds_report.append(
             {
                 "round": round_idx,
@@ -187,8 +208,8 @@ async def run_build_pipeline(
         if critique.passed:
             break
 
-    assert artifact_path is not None
-    assert critique_feedback is not None
+    assert last_good_artifact is not None
+    assert last_good_critique is not None
 
     design_spec_path = run_dir / "design_spec.json"
     reference_urls = [ref.url for ref in refs] or list(spec.reference_urls)
@@ -196,14 +217,16 @@ async def run_build_pipeline(
     report: dict[str, Any] = {
         "niche": niche,
         "target_format": target_format,
-        "artifact_path": _format_output_path(artifact_path),
+        "artifact_path": _format_output_path(last_good_artifact),
         "design_spec_path": _format_output_path(design_spec_path),
-        "preview_pngs": [_format_output_path(p) for p in final_previews],
+        "preview_pngs": [_format_output_path(p) for p in last_good_previews],
         "reference_urls": reference_urls,
         "rounds": rounds_report,
-        "final_score": critique_feedback.score,
-        "passed": critique_feedback.passed,
+        "final_score": last_good_critique.score,
+        "passed": last_good_critique.passed,
     }
+    if refinement_warning:
+        report["warning"] = refinement_warning
 
     (run_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report

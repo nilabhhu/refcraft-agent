@@ -18,7 +18,12 @@ from PIL import Image, ImageDraw, ImageFont
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
 from pptx import Presentation
 
-from refcraft.builders.base import get_genai_client
+from refcraft.builders.base import (
+    generate_content_with_retry,
+    get_genai_client,
+    redact_sensitive_text,
+    resolve_gemini_model,
+)
 from refcraft.cache import get_cache_dir
 from refcraft.config import settings
 from refcraft.schemas import CritiqueResult, DesignSpec, ExtractedStyles, TargetFormat
@@ -40,7 +45,7 @@ def _resolve_critic_model(model: str | None = None) -> str:
     if isinstance(val, str) and val.strip():
         return val.strip()
     env_val = os.environ.get("GEMINI_CRITIC_MODEL", "").strip()
-    return env_val or "gemini-2.5-pro"
+    return env_val or "gemini-4-hydrogen"
 
 
 def _render_ppt_wireframes(pptx_path: Path, preview_dir: Path) -> list[Path]:
@@ -237,12 +242,13 @@ async def render_artifact_to_pngs(
 def _build_critique_prompt(spec: DesignSpec, user_prompt: str, output_count: int, ref_count: int) -> str:
     """Build the impeccable-grade multimodal visual critique prompt."""
     anti_slop = "\n".join(f"  - {r}" for r in spec.anti_slop_rules)
+    safe_prompt = redact_sensitive_text(user_prompt.strip())
     return (
         "You are an exacting Design Critic performing an impartial, impeccable-grade visual audit.\n"
         f"You are given {output_count} rendered preview image(s) of the generated `{spec.target_format}` artifact "
         f"followed by {ref_count} reference screenshot(s) from the target niche.\n\n"
         f"NICHE: {spec.niche}\n"
-        f"USER BRIEF: {user_prompt.strip()}\n"
+        f"USER BRIEF: {safe_prompt}\n"
         f"EXPECTED PALETTE: bg={spec.palette.bg}, surface={spec.palette.surface}, ink={spec.palette.ink}, "
         f"muted={spec.palette.muted}, accent={spec.palette.accent}, border={spec.palette.border}\n"
         f"EXPECTED TYPOGRAPHY: display={spec.typography.display_font}, body={spec.typography.body_font}, "
@@ -304,7 +310,9 @@ def critique_output(
     prompt = _build_critique_prompt(spec, user_prompt, len(output_parts), len(ref_parts))
     contents: list[Any] = [prompt, *output_parts, *ref_parts]
 
-    response = active_client.models.generate_content(
+    fallback = resolve_gemini_model()
+    response = generate_content_with_retry(
+        active_client,
         model=active_model,
         contents=contents,
         config=types.GenerateContentConfig(
@@ -312,6 +320,7 @@ def critique_output(
             response_schema=CritiqueResult,
             temperature=0.2,
         ),
+        fallback_model=fallback if fallback != active_model else None,
     )
 
     raw_json = getattr(response, "text", None)

@@ -75,6 +75,11 @@ def build_command(
         "--no-cache",
         help="Bypass local reference cache and capture fresh references.",
     ),
+    include_adb: bool = typer.Option(
+        False,
+        "--include-adb",
+        help="Opt in to capturing an attached Android device screen via adb for apk format.",
+    ),
 ) -> None:
     """Research niche references, synthesize a DesignSpec, build output, and self-critique."""
     fmt = cast(TargetFormat, target_format.value)
@@ -89,6 +94,7 @@ def build_command(
                 custom_urls=custom_urls,
                 max_rounds=max_rounds,
                 use_cache=not no_cache,
+                include_adb=include_adb,
             )
         )
     except Exception as exc:
@@ -150,6 +156,11 @@ def inspect_refs_command(
         "--no-cache",
         help="Bypass local reference cache and capture fresh references.",
     ),
+    include_adb: bool = typer.Option(
+        False,
+        "--include-adb",
+        help="Opt in to capturing an attached Android device screen via adb for apk format.",
+    ),
 ) -> None:
     """Capture niche references and print extracted design tokens plus synthesized DesignSpec."""
     fmt = cast(TargetFormat, target_format.value)
@@ -162,6 +173,7 @@ def inspect_refs_command(
                 niche=niche,
                 custom_urls=custom_urls,
                 use_cache=not no_cache,
+                include_adb=include_adb,
             )
         )
     except Exception as exc:

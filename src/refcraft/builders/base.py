@@ -1,15 +1,22 @@
-"""Shared Gemini client resolution, DesignSpec CSS token generation, and critique formatting."""
+"""Shared Gemini client resolution, retry/fallback, PII redaction, CSS tokens, and critique formatting."""
 
 from __future__ import annotations
 
+import logging
 import os
+import random
 import re
+import time
+from typing import Any
 from urllib.parse import quote_plus
 
 from google import genai
+from google.genai import types
 
 from refcraft.config import Settings, settings
 from refcraft.schemas import CritiqueResult, DesignSpec
+
+logger = logging.getLogger(__name__)
 
 _SYSTEM_FONT_NAMES = frozenset(
     {
@@ -77,6 +84,13 @@ _CSS_SHADOW_VALUE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_GOOGLE_KEY_RE = re.compile(r"\bAI" + r"za[0-9A-Za-z_-]{20,}")
+_TAVILY_KEY_RE = re.compile(r"\btv" + r"ly-[0-9A-Za-z_-]+")
+_SK_KEY_RE = re.compile(r"\bsk" + r"-[0-9A-Za-z_-]{16,}")
+_BEARER_RE = re.compile(r"\bBearer\s+(?!\[REDACTED)[A-Za-z0-9._~+/-]{8,}=*")
+_WIN_USER_PATH_RE = re.compile(r"(?i)C:[\\/]+U" + r"sers[\\/]+[^\\/\s\"']+")
+_RETRY_SECONDS_RE = re.compile(r"retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
+
 
 def _read_setting(active_settings: Settings, key: str, default: str = "") -> str:
     val = getattr(active_settings, key, "")
@@ -84,6 +98,172 @@ def _read_setting(active_settings: Settings, key: str, default: str = "") -> str
         return val.strip()
     env_val = os.environ.get(key, "").strip()
     return env_val or default
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Scrub accidental API keys, Bearer tokens, and personal Windows user paths before LLM calls."""
+    if not text:
+        return text
+    cleaned = _GOOGLE_KEY_RE.sub("[REDACTED_GOOGLE_KEY]", text)
+    cleaned = _TAVILY_KEY_RE.sub("[REDACTED_TAVILY_KEY]", cleaned)
+    cleaned = _SK_KEY_RE.sub("[REDACTED_API_KEY]", cleaned)
+    cleaned = _BEARER_RE.sub("Bearer [REDACTED_TOKEN]", cleaned)
+    cleaned = _WIN_USER_PATH_RE.sub("[REDACTED_USER_PATH]", cleaned)
+    return cleaned
+
+
+def _is_retryable_gemini_error(exc: Exception) -> bool:
+    """Detect transient 429/quota or 503/unavailable responses from google-genai."""
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code in (429, 503, 502, 504):
+        return True
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "429",
+            "resource_exhausted",
+            "rate limit",
+            "quota",
+            "503",
+            "unavailable",
+            "overloaded",
+            "temporarily unavailable",
+        )
+    )
+
+
+def _extract_retry_delay(exc: Exception, attempt: int, base_delay: float) -> float:
+    """Compute bounded exponential backoff with jitter or honor Retry-After hints."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if isinstance(headers, dict):
+        retry_after = headers.get("Retry-After") or headers.get("retry-after")
+        if retry_after is not None:
+            try:
+                return min(60.0, max(0.0, float(retry_after)))
+            except (TypeError, ValueError):
+                pass
+
+    match = _RETRY_SECONDS_RE.search(str(exc))
+    if match:
+        try:
+            return min(60.0, max(0.0, float(match.group(1))))
+        except ValueError:
+            pass
+
+    jitter = random.uniform(0.0, max(0.0, base_delay * 0.5))
+    return min(60.0, base_delay * (2**attempt) + jitter)
+
+
+def _is_hard_zero_quota(exc: Exception) -> bool:
+    """Detect Free Tier zero-quota limits where sleeping/retrying the same model cannot succeed."""
+    msg = str(exc).lower()
+    return "limit: 0" in msg or "limit:0" in msg
+
+
+def _call_model_with_retries(
+    client: genai.Client,
+    *,
+    model: str,
+    contents: Any,
+    config: types.GenerateContentConfig,
+    max_retries: int,
+    base_delay: float,
+) -> Any:
+    """Invoke client.models.generate_content with bounded retries for transient 429/503 errors."""
+    last_exc: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            return client.models.generate_content(model=model, contents=contents, config=config)
+        except Exception as exc:
+            last_exc = exc
+            if _is_hard_zero_quota(exc):
+                raise
+            if not _is_retryable_gemini_error(exc) or attempt >= max_retries:
+                raise
+            delay = _extract_retry_delay(exc, attempt, base_delay)
+            logger.warning(
+                "Gemini call on %s hit transient limit (%s); retrying in %.2fs (%d/%d)",
+                model,
+                exc,
+                delay,
+                attempt + 1,
+                max_retries,
+            )
+            if delay > 0:
+                time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
+
+
+def generate_content_with_retry(
+    client: genai.Client,
+    *,
+    model: str,
+    contents: Any,
+    config: types.GenerateContentConfig,
+    fallback_model: str | list[str] | tuple[str, ...] | None = None,
+    max_retries: int = 3,
+    base_delay: float = 2.0,
+) -> Any:
+    """Call Gemini generate_content with exponential backoff and fallback models on quota/503/404."""
+    try:
+        return _call_model_with_retries(
+            client,
+            model=model,
+            contents=contents,
+            config=config,
+            max_retries=max_retries,
+            base_delay=base_delay,
+        )
+    except Exception as exc:
+        msg = str(exc).lower()
+        is_missing = "not found" in msg or "404" in msg or "no longer available" in msg
+        can_fallback = _is_retryable_gemini_error(exc) or is_missing or "permission" in msg
+        if not can_fallback:
+            raise
+
+        candidates: list[str] = []
+        if isinstance(fallback_model, str):
+            candidates.append(fallback_model.strip())
+        elif fallback_model is not None:
+            candidates.extend(str(item).strip() for item in fallback_model)
+        candidates.extend(["gemini-4-hydrogen", "gemini-3.5-flash-lite"])
+
+        deduped: list[str] = []
+        primary_clean = model.strip()
+        for cand in candidates:
+            if cand and cand != primary_clean and cand not in deduped:
+                deduped.append(cand)
+
+        if not deduped:
+            raise
+
+        last_exc: Exception = exc
+        for fb in deduped:
+            logger.warning(
+                "Primary model %s failed (%s); falling back to %s",
+                model,
+                last_exc,
+                fb,
+            )
+            try:
+                return _call_model_with_retries(
+                    client,
+                    model=fb,
+                    contents=contents,
+                    config=config,
+                    max_retries=max_retries,
+                    base_delay=base_delay,
+                )
+            except Exception as fb_exc:
+                last_exc = fb_exc
+                fb_msg = str(fb_exc).lower()
+                fb_missing = "not found" in fb_msg or "404" in fb_msg or "no longer available" in fb_msg
+                if not (_is_retryable_gemini_error(fb_exc) or fb_missing or "permission" in fb_msg):
+                    raise
+        raise last_exc
 
 
 def get_genai_client(client: genai.Client | None = None) -> genai.Client:
@@ -104,7 +284,7 @@ def resolve_gemini_model(model: str | None = None) -> str:
     """Resolve the active Gemini generation model from override, Settings, or env."""
     if model and model.strip():
         return model.strip()
-    return _read_setting(settings, "GEMINI_MODEL", "gemini-2.5-flash")
+    return _read_setting(settings, "GEMINI_MODEL", "gemini-4-hydrogen")
 
 
 def primary_font_name(font_family: str) -> str:
@@ -121,10 +301,18 @@ def _format_css_font_stack(font_family: str, fallback: str) -> str:
     formatted: list[str] = []
     for part in parts:
         lower = part.lower()
-        if lower in {"sans-serif", "serif", "monospace", "cursive", "fantasy", "system-ui", "ui-sans-serif", "ui-serif", "ui-monospace"}:
+        if lower in {
+            "sans-serif",
+            "serif",
+            "monospace",
+            "cursive",
+            "fantasy",
+            "system-ui",
+            "ui-sans-serif",
+            "ui-serif",
+            "ui-monospace",
+        }:
             formatted.append(part)
-        elif " " in part or not part.isascii():
-            formatted.append(f"'{part}'")
         else:
             formatted.append(f"'{part}'")
     if parts[-1].lower() not in {"sans-serif", "serif", "monospace", "system-ui"}:
@@ -297,6 +485,8 @@ def ensure_tokens_in_html(html: str, tokens_block: str) -> str:
 
 
 __all__ = [
+    "redact_sensitive_text",
+    "generate_content_with_retry",
     "get_genai_client",
     "resolve_gemini_model",
     "primary_font_name",

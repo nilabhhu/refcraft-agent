@@ -14,7 +14,9 @@ from refcraft.builders.base import (
     build_css_tokens,
     ensure_tokens_in_html,
     format_critique_patch,
+    generate_content_with_retry,
     get_genai_client,
+    redact_sensitive_text,
     resolve_gemini_model,
     strip_code_fences,
 )
@@ -70,12 +72,14 @@ def _build_pdf_prompt(
     critique_patch = format_critique_patch(critique_feedback)
     critique_section = f"\n\n{critique_patch}" if critique_patch else ""
 
+    safe_prompt = redact_sensitive_text(user_prompt.strip())
+
     return (
         "You are an editorial publication designer producing a print-ready HTML document (`document.html`) "
         "that will be printed to A4 PDF via headless Chromium.\n"
         "You MUST strictly obey the DesignSpec CSS tokens and editorial print discipline below.\n\n"
         f"NICHE: {spec.niche}\n"
-        f"USER BRIEF: {user_prompt.strip()}\n\n"
+        f"USER BRIEF: {safe_prompt}\n\n"
         "REQUIRED HEAD TOKEN BLOCK (include verbatim inside <head>):\n"
         f"{tokens_block}\n"
         f"{_PAGE_RULE_CSS}\n\n"
@@ -115,7 +119,8 @@ async def build_pdf(
     tokens_block = build_css_tokens(spec)
     prompt = _build_pdf_prompt(user_prompt, spec, tokens_block, critique_feedback)
 
-    response = active_client.models.generate_content(
+    response = generate_content_with_retry(
+        active_client,
         model=active_model,
         contents=prompt,
         config=types.GenerateContentConfig(temperature=0.3),

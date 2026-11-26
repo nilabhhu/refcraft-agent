@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
+from pathlib import Path
 from typing import Any, cast
 
 try:
@@ -11,11 +12,12 @@ try:
 except ImportError:
     from mcp.server.mcpserver import MCPServer as FastMCP
 
-from refcraft.config import settings
+from refcraft.config import PROJECT_ROOT, settings
 from refcraft.pipeline import inspect_niche_references, run_build_pipeline
 from refcraft.schemas import TargetFormat
 
 _VALID_FORMATS = ("web", "pdf", "ppt", "apk")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 mcp = FastMCP("refcraft")
 
@@ -27,6 +29,37 @@ def _validate_format(target_format: str) -> TargetFormat:
             f"Unsupported target_format {target_format!r}; expected one of {', '.join(_VALID_FORMATS)}."
         )
     return cast(TargetFormat, normalized)
+
+
+def _allow_external_local_refs() -> bool:
+    if bool(getattr(settings, "REFCRAFT_ALLOW_LOCAL_REFS", False)):
+        return True
+    return os.environ.get("REFCRAFT_ALLOW_LOCAL_REFS", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _validate_mcp_urls(urls: list[str] | None) -> list[str] | None:
+    """Block arbitrary out-of-repo local file paths in MCP mode unless explicitly enabled."""
+    if not urls:
+        return urls
+    allow_external = _allow_external_local_refs()
+    root_resolved = PROJECT_ROOT.resolve()
+
+    for raw in urls:
+        item = raw.strip()
+        if not item:
+            continue
+        lower = item.lower()
+        if lower.startswith(("http://", "https://")):
+            continue
+        if allow_external:
+            continue
+        candidate = Path(item).resolve()
+        if not candidate.is_relative_to(root_resolved):
+            raise ValueError(
+                f"Local reference path outside project root is blocked in MCP mode: {raw!r}. "
+                "Set REFCRAFT_ALLOW_LOCAL_REFS=1 to allow external local files."
+            )
+    return urls
 
 
 @mcp.tool()
@@ -41,15 +74,17 @@ async def refcraft_inspect_refs(
     Args:
         target_format: Output format ('web', 'pdf', 'ppt', or 'apk').
         niche: Domain or aesthetic niche to research (e.g. 'fintech analytics').
-        urls: Optional list of custom reference URLs or local PDF/PPTX paths.
+        urls: Optional list of custom reference URLs or in-repo PDF/PPTX paths.
         use_cache: Reuse cached captured references when available.
     """
     fmt = _validate_format(target_format)
+    safe_urls = _validate_mcp_urls(urls)
     refs, spec = await inspect_niche_references(
         target_format=fmt,
         niche=niche,
-        custom_urls=urls,
+        custom_urls=safe_urls,
         use_cache=use_cache,
+        include_adb=False,
     )
     return {
         "target_format": fmt,
@@ -75,18 +110,20 @@ async def refcraft_build(
         target_format: Output format ('web', 'pdf', 'ppt', or 'apk').
         niche: Domain or aesthetic niche for reference research.
         prompt: Specific product/content brief for generation.
-        urls: Optional custom reference URLs or local PDF/PPTX files.
+        urls: Optional custom reference URLs or in-repo PDF/PPTX files.
         max_rounds: Maximum build + visual self-critique refinement rounds (default 2).
         use_cache: Reuse cached niche references when available.
     """
     fmt = _validate_format(target_format)
+    safe_urls = _validate_mcp_urls(urls)
     return await run_build_pipeline(
         target_format=fmt,
         niche=niche,
         user_prompt=prompt,
-        custom_urls=urls,
+        custom_urls=safe_urls,
         max_rounds=max_rounds,
         use_cache=use_cache,
+        include_adb=False,
     )
 
 
@@ -124,6 +161,12 @@ def _wrap_bearer_auth(asgi_app: Any, expected_token: str) -> Any:
 def run_http(host: str = "127.0.0.1", port: int = 8765) -> None:
     """Launch the RefCraft MCP server over Streamable HTTP (/mcp)."""
     http_token = (settings.REFCRAFT_HTTP_TOKEN or os.environ.get("REFCRAFT_HTTP_TOKEN", "")).strip()
+    is_loopback = host.strip().lower() in _LOOPBACK_HOSTS
+    if not is_loopback and not http_token:
+        raise ValueError(
+            f"REFCRAFT_HTTP_TOKEN must be set before binding Streamable HTTP MCP to non-loopback host {host!r}."
+        )
+
     if http_token and hasattr(mcp, "streamable_http_app"):
         import uvicorn
 

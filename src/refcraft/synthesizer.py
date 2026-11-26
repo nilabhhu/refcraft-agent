@@ -12,6 +12,7 @@ from google import genai
 from google.genai import types
 from PIL import Image
 
+from refcraft.builders.base import generate_content_with_retry, redact_sensitive_text
 from refcraft.cache import get_cache_dir
 from refcraft.config import PROJECT_ROOT, Settings, settings
 from refcraft.schemas import DesignSpec, ExtractedStyles, TargetFormat
@@ -112,12 +113,13 @@ def _format_ref_block(index: int, ref: ExtractedStyles) -> str:
     colors = ", ".join(ref.colors_hex) if ref.colors_hex else "none detected"
     radii = ", ".join(ref.border_radii) if ref.border_radii else "none detected"
     spacing = "; ".join(ref.spacing_notes) if ref.spacing_notes else "none recorded"
-    layout = ref.layout_summary.strip() or "not summarized"
+    layout = redact_sensitive_text(ref.layout_summary.strip()) or "not summarized"
+    safe_title = redact_sensitive_text(ref.title) if ref.title else "Untitled"
 
     return (
         f"Reference {index}:\n"
         f"  - URL: {ref.url}\n"
-        f"  - Title: {ref.title or 'Untitled'}\n"
+        f"  - Title: {safe_title}\n"
         f"  - Fonts: {fonts}\n"
         f"  - Colors (hex): {colors}\n"
         f"  - Border radii: {radii}\n"
@@ -139,15 +141,17 @@ def _build_synthesis_prompt(
 
     cross_pollination = _build_cross_pollination_rule(len(refs))
     format_guidance = _FORMAT_TOKEN_GUIDANCE[target_format]
+    safe_niche = redact_sensitive_text(niche.strip())
+    safe_brief = redact_sensitive_text(user_prompt.strip())
 
     return (
         "You are RefCraft's Principal Design Director, guided by high-craft frontend engineering, "
         "optical typography, and tactile minimalist restraint.\n"
         "Analyze the attached reference screenshots alongside the extracted DOM/document tokens below, "
         "and synthesize a cohesive, production-ready DesignSpec JSON.\n\n"
-        f"NICHE: {niche.strip()}\n"
+        f"NICHE: {safe_niche}\n"
         f"TARGET FORMAT: {target_format}\n"
-        f"USER BRIEF: {user_prompt.strip()}\n\n"
+        f"USER BRIEF: {safe_brief}\n\n"
         "EXTRACTED REFERENCES:\n"
         f"{ref_blocks}\n\n"
         "STRICT ANTI-SLOP SYNTHESIS RULES:\n"
@@ -239,7 +243,7 @@ def synthesize_design_spec(
     if not user_prompt.strip():
         raise ValueError("user_prompt must be a non-empty string.")
 
-    active_model = (model or _resolve_gemini_setting(settings, "GEMINI_MODEL", "gemini-2.5-flash")).strip()
+    active_model = (model or _resolve_gemini_setting(settings, "GEMINI_MODEL", "gemini-4-hydrogen")).strip()
 
     if client is None:
         api_key = _resolve_gemini_setting(settings, "GEMINI_API_KEY", "")
@@ -254,7 +258,8 @@ def synthesize_design_spec(
     image_parts = _collect_image_parts(refs, out_dir, target_format, niche)
     contents: list[Any] = [prompt_text, *image_parts]
 
-    response = client.models.generate_content(
+    response = generate_content_with_retry(
+        client,
         model=active_model,
         contents=contents,
         config=types.GenerateContentConfig(

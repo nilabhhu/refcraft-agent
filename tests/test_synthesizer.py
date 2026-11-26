@@ -204,7 +204,7 @@ def test_synthesize_design_spec_with_mock_client_writes_json_and_caps_images(tmp
         user_prompt="Create a clean editorial landing page for robotics telemetry.",
         refs=refs,
         out_dir=tmp_path,
-        model="gemini-2.5-flash",
+        model="gemini-4-hydrogen",
         client=fake_client,  # type: ignore[arg-type]
     )
 
@@ -219,7 +219,7 @@ def test_synthesize_design_spec_with_mock_client_writes_json_and_caps_images(tmp
 
     assert len(fake_client.models.calls) == 1
     call = fake_client.models.calls[0]
-    assert call["model"] == "gemini-2.5-flash"
+    assert call["model"] == "gemini-4-hydrogen"
     assert call["config"].response_mime_type == "application/json"
     assert call["config"].response_schema is DesignSpec
     assert call["config"].temperature == 0.3
