@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "refcraft"
+version = "0.1.0"
+description = "Reference-driven visual design agent that eliminates AI slop across Web apps, PDFs, PPTX decks, and APK UI themes."
+requires-python = ">=3.11"
+dependencies = [
+    "google-genai",
+    "pydantic>=2.7",
+    "python-dotenv",
+    "playwright",
+    "httpx",
+    "beautifulsoup4",
+    "python-pptx",
+    "pypdfium2",
+    "pymupdf",
+    "pillow",
+    "typer",
+    "rich",
+    "ddgs",
+    "mcp",
+    "pytest",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+refcraft = "refcraft.cli:app"
+refcraft-mcp = "refcraft.mcp_server:run_stdio"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

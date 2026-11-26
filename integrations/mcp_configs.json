@@ -1,0 +1,23 @@
+{
+  "antigravity_and_claude_desktop": {
+    "mcpServers": {
+      "refcraft": {
+        "command": "<PATH_TO_REFCRAFT>\\.venv\\Scripts\\refcraft-mcp.exe",
+        "args": [],
+        "env": {
+          "GEMINI_API_KEY": "<YOUR_GEMINI_API_KEY>",
+          "TAVILY_API_KEY": "",
+          "SERPER_API_KEY": ""
+        }
+      }
+    }
+  },
+  "claude_code_cli": {
+    "command": "claude mcp add refcraft -- <PATH_TO_REFCRAFT>\\.venv\\Scripts\\refcraft-mcp.exe"
+  },
+  "chatgpt_and_codex_http": {
+    "start_server_command": "<PATH_TO_REFCRAFT>\\.venv\\Scripts\\refcraft.exe serve-mcp --transport streamable-http --host 127.0.0.1 --port 8765",
+    "mcp_url": "http://127.0.0.1:8765/mcp",
+    "optional_bearer_env": "REFCRAFT_HTTP_TOKEN"
+  }
+}

@@ -1,0 +1,286 @@
+"""Stage 3 multimodal DesignSpec synthesis grounded in captured real-world references."""
+
+from __future__ import annotations
+
+import io
+import logging
+import os
+from pathlib import Path
+from typing import Any
+
+from google import genai
+from google.genai import types
+from PIL import Image
+
+from refcraft.cache import get_cache_dir
+from refcraft.config import PROJECT_ROOT, Settings, settings
+from refcraft.schemas import DesignSpec, ExtractedStyles, TargetFormat
+
+logger = logging.getLogger(__name__)
+
+_MAX_IMAGES_PER_REF = 2
+_MAX_TOTAL_IMAGES = 6
+
+_FORMAT_TOKEN_GUIDANCE: dict[TargetFormat, str] = {
+    "web": (
+        "Target format is WEB: use responsive CSS typography units (e.g. 'clamp(2.5rem, 5vw, 4.5rem)' for h1_size, "
+        "'2rem' for h2_size, '1rem' for body_size, line_height ~ '1.5', letter_spacing_display ~ '-0.03em'), "
+        "grid_columns=12, px/rem radii, and a rhythmic multi-section landing cadence (asymmetric hero, editorial "
+        "proof strip, split showcase, structured footer). Pair an expressive display face with a crisp readable "
+        "body font and tabular mono font rather than generic default stacks."
+    ),
+    "pdf": (
+        "Target format is PDF: use print-calibrated point units (e.g. '28pt' for h1_size, '18pt' for h2_size, "
+        "'10.5pt' for body_size, line_height ~ '1.45', letter_spacing_display ~ '-0.02em'), grid_columns between "
+        "2 and 12 suited to editorial multi-column layout, restrained 0px-4px radii, hairline rules instead of "
+        "drop shadows, and a structured publication cadence (cover-header, executive-summary, data-table, "
+        "analytical-spread, colophon-footer)."
+    ),
+    "ppt": (
+        "Target format is PPT (16:9 widescreen deck): use presentation-legible point units (e.g. '42pt' for h1_size, "
+        "'26pt' for h2_size, '15pt' for body_size, line_height ~ '1.3', letter_spacing_display ~ '-0.02em'), "
+        "grid_columns=12, restrained card radii (0px-8px), flat tonal surface hierarchy without muddy drop shadows, "
+        "and a varied slide cadence (cover-title, thesis-statement, metric-spotlight, split-comparison, "
+        "architecture-diagram, closing-cta)."
+    ),
+    "apk": (
+        "Target format is APK (Android mobile UI theme): use mobile density-independent units (e.g. '28sp' for "
+        "h1_size, '20sp' for h2_size, '15sp' for body_size, line_height ~ '1.4', letter_spacing_display ~ '-0.02em', "
+        "dp card radii like '12dp' or '16dp'), grid_columns=4, crisp surface elevation via tonal contrast + 1dp "
+        "hairline borders, 48dp touch targets, and a mobile screen cadence (top-app-bar, primary-status-card, "
+        "segmented-filter, action-list, bottom-navigation)."
+    ),
+}
+
+
+def _prepare_image_part(path: Path, max_width: int = 1400) -> types.Part:
+    """Load an image, composite alpha to RGB if needed, downscale proportionally, and return a JPEG Part."""
+    if max_width < 1:
+        raise ValueError(f"max_width must be >= 1, got {max_width}")
+
+    with Image.open(path) as img:
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            background = Image.new("RGB", rgba.size, (255, 255, 255))
+            background.paste(rgba, mask=rgba.getchannel("A"))
+            rgb = background
+        elif img.mode != "RGB":
+            rgb = img.convert("RGB")
+        else:
+            rgb = img.copy()
+
+        try:
+            if rgb.width > max_width:
+                target_height = max(1, round(rgb.height * (max_width / rgb.width)))
+                rgb = rgb.resize((max_width, target_height), Image.Resampling.LANCZOS)
+
+            buffer = io.BytesIO()
+            rgb.save(buffer, format="JPEG", quality=85, optimize=True)
+        finally:
+            rgb.close()
+
+    return types.Part.from_bytes(data=buffer.getvalue(), mime_type="image/jpeg")
+
+
+def _build_cross_pollination_rule(ref_count: int) -> str:
+    """Return cross-pollination guidance tailored to the number of inspected references."""
+    if ref_count >= 3:
+        return (
+            "1. Cross-pollinate, never clone: synthesize layout rhythm and section cadence from Ref 1, "
+            "typographic scale and whitespace generosity from Ref 2, and color mood and surface hierarchy "
+            "from Ref 3."
+        )
+    if ref_count == 2:
+        return (
+            "1. Cross-pollinate, never clone: blend layout rhythm and section cadence from Ref 1 with "
+            "typographic scale, whitespace generosity, and color/surface hierarchy from Ref 2."
+        )
+    if ref_count == 1:
+        return (
+            "1. Cross-pollinate, never clone: preserve the structural restraint and visual pacing of Ref 1 "
+            "while adapting its typography and tonal system originally to the target niche."
+        )
+    return (
+        "1. First-principles editorial synthesis: no reference screenshots were captured, so derive a cohesive, "
+        "human-crafted layout rhythm, disciplined typography pairing, and restrained palette directly for the niche."
+    )
+
+
+def _format_ref_block(index: int, ref: ExtractedStyles) -> str:
+    """Serialize one ExtractedStyles instance into a structured prompt context block."""
+    fonts = ", ".join(ref.fonts) if ref.fonts else "none detected"
+    colors = ", ".join(ref.colors_hex) if ref.colors_hex else "none detected"
+    radii = ", ".join(ref.border_radii) if ref.border_radii else "none detected"
+    spacing = "; ".join(ref.spacing_notes) if ref.spacing_notes else "none recorded"
+    layout = ref.layout_summary.strip() or "not summarized"
+
+    return (
+        f"Reference {index}:\n"
+        f"  - URL: {ref.url}\n"
+        f"  - Title: {ref.title or 'Untitled'}\n"
+        f"  - Fonts: {fonts}\n"
+        f"  - Colors (hex): {colors}\n"
+        f"  - Border radii: {radii}\n"
+        f"  - Spacing notes: {spacing}\n"
+        f"  - Layout summary: {layout}"
+    )
+
+
+def _build_synthesis_prompt(
+    niche: str,
+    target_format: TargetFormat,
+    user_prompt: str,
+    refs: list[ExtractedStyles],
+) -> str:
+    """Build the multimodal DesignSpec synthesis prompt embedding reference tokens and anti-slop rules."""
+    ref_blocks = "\n\n".join(_format_ref_block(idx, ref) for idx, ref in enumerate(refs, start=1))
+    if not ref_blocks:
+        ref_blocks = "No external reference captures provided."
+
+    cross_pollination = _build_cross_pollination_rule(len(refs))
+    format_guidance = _FORMAT_TOKEN_GUIDANCE[target_format]
+
+    return (
+        "You are RefCraft's Principal Design Director, guided by high-craft frontend engineering, "
+        "optical typography, and tactile minimalist restraint.\n"
+        "Analyze the attached reference screenshots alongside the extracted DOM/document tokens below, "
+        "and synthesize a cohesive, production-ready DesignSpec JSON.\n\n"
+        f"NICHE: {niche.strip()}\n"
+        f"TARGET FORMAT: {target_format}\n"
+        f"USER BRIEF: {user_prompt.strip()}\n\n"
+        "EXTRACTED REFERENCES:\n"
+        f"{ref_blocks}\n\n"
+        "STRICT ANTI-SLOP SYNTHESIS RULES:\n"
+        f"{cross_pollination}\n"
+        "2. 60/30/10 color discipline & WCAG AA contrast: allocate ~60% to neutral canvas `bg`, ~30% to "
+        "tonal `surface`/`surface_alt` separated by quiet 1px hairline `border` tokens (prefer flat or hairline "
+        "elevation over muddy drop shadows), and ~10% to a single restrained `accent` paired with `accent_ink`. "
+        "Enforce WCAG AA contrast (at least 4.5:1) between `ink` and both `bg` and `surface`, as well as "
+        "between `accent_ink` and `accent`.\n"
+        "3. Hard Anti-Slop Bans: populate `anti_slop_rules` with concrete, enforceable prohibitions against "
+        "generic purple/indigo-to-cyan gradients, identical 3-column emoji icon card grids, floating neon glow "
+        "blobs, generic filler slogans (e.g., 'Unlock the future of...', 'Next-gen AI platform'), and noisy "
+        "heavy borders — unless explicitly justified by the inspected references.\n"
+        f"4. Format-aware tokens: {format_guidance}\n\n"
+        "Return ONLY valid JSON matching the DesignSpec schema. Populate `reference_urls` with the actual "
+        "reference URLs inspected, and explain your token synthesis rationale concisely in `synthesis_notes`."
+    )
+
+
+def _resolve_screenshot_path(
+    raw_path: str,
+    out_dir: Path | None,
+    cache_entry_dir: Path | None,
+) -> Path | None:
+    """Locate an existing screenshot file from relative or absolute stored paths."""
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        return candidate if candidate.is_file() else None
+
+    search_roots = [root for root in (out_dir, cache_entry_dir, PROJECT_ROOT, Path.cwd()) if root is not None]
+    for root in search_roots:
+        resolved = root / candidate
+        if resolved.is_file():
+            return resolved
+    return None
+
+
+def _collect_image_parts(
+    refs: list[ExtractedStyles],
+    out_dir: Path | None,
+    target_format: TargetFormat,
+    niche: str,
+) -> list[types.Part]:
+    """Prepare up to 2 JPEG screenshot Parts per reference, capped at 6 total images."""
+    cache_entry_dir = get_cache_dir(target_format, niche)
+    parts: list[types.Part] = []
+
+    for ref in refs:
+        if len(parts) >= _MAX_TOTAL_IMAGES:
+            break
+        per_ref = 0
+        for raw_path in ref.screenshot_paths:
+            if per_ref >= _MAX_IMAGES_PER_REF or len(parts) >= _MAX_TOTAL_IMAGES:
+                break
+            resolved = _resolve_screenshot_path(raw_path, out_dir, cache_entry_dir)
+            if resolved is None:
+                logger.warning("Skipping missing reference screenshot during synthesis: %s", raw_path)
+                continue
+            try:
+                parts.append(_prepare_image_part(resolved))
+                per_ref += 1
+            except Exception as exc:
+                logger.warning("Failed to prepare screenshot %s: %s", resolved, exc)
+
+    return parts
+
+
+def _resolve_gemini_setting(active_settings: Settings, attr_name: str, default: str = "") -> str:
+    """Read Gemini setting from Settings first, then process environment, then default."""
+    val = getattr(active_settings, attr_name, "")
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    env_val = os.environ.get(attr_name, "").strip()
+    return env_val or default
+
+
+def synthesize_design_spec(
+    niche: str,
+    target_format: TargetFormat,
+    user_prompt: str,
+    refs: list[ExtractedStyles],
+    out_dir: Path | None = None,
+    model: str | None = None,
+    client: genai.Client | None = None,
+) -> DesignSpec:
+    """Synthesize a constrained DesignSpec JSON from reference tokens and screenshots via Gemini."""
+    if not niche.strip():
+        raise ValueError("niche must be a non-empty string.")
+    if not user_prompt.strip():
+        raise ValueError("user_prompt must be a non-empty string.")
+
+    active_model = (model or _resolve_gemini_setting(settings, "GEMINI_MODEL", "gemini-2.5-flash")).strip()
+
+    if client is None:
+        api_key = _resolve_gemini_setting(settings, "GEMINI_API_KEY", "")
+        if not api_key:
+            raise ValueError(
+                "GEMINI_API_KEY is missing. Add GEMINI_API_KEY=<your-key> to .env "
+                "or set the GEMINI_API_KEY environment variable before synthesizing a DesignSpec."
+            )
+        client = genai.Client(api_key=api_key)
+
+    prompt_text = _build_synthesis_prompt(niche, target_format, user_prompt, refs)
+    image_parts = _collect_image_parts(refs, out_dir, target_format, niche)
+    contents: list[Any] = [prompt_text, *image_parts]
+
+    response = client.models.generate_content(
+        model=active_model,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=DesignSpec,
+            temperature=0.3,
+        ),
+    )
+
+    raw_text = getattr(response, "text", None)
+    if not raw_text or not str(raw_text).strip():
+        raise ValueError("Gemini returned an empty response while synthesizing DesignSpec.")
+
+    spec = DesignSpec.model_validate_json(str(raw_text))
+    if not spec.reference_urls and refs:
+        spec = spec.model_copy(update={"reference_urls": [ref.url for ref in refs]})
+
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "design_spec.json").write_text(spec.model_dump_json(indent=2), encoding="utf-8")
+
+    return spec
+
+
+__all__ = [
+    "_prepare_image_part",
+    "_build_synthesis_prompt",
+    "synthesize_design_spec",
+]

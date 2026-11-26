@@ -1,0 +1,331 @@
+"""Stage 5 visual preview rendering and multimodal anti-slop critique loop."""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import pymupdf
+import pypdfium2
+from google import genai
+from google.genai import types
+from PIL import Image, ImageDraw, ImageFont
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
+from pptx import Presentation
+
+from refcraft.builders.base import get_genai_client
+from refcraft.cache import get_cache_dir
+from refcraft.config import settings
+from refcraft.schemas import CritiqueResult, DesignSpec, ExtractedStyles, TargetFormat
+from refcraft.synthesizer import _prepare_image_part, _resolve_screenshot_path
+
+logger = logging.getLogger(__name__)
+
+_MAX_PREVIEW_HEIGHT = 4500
+_MAX_PPT_SLIDES = 4
+_MAX_PDF_PAGES = 3
+_MAX_CRITIQUE_IMAGES = 3
+
+
+def _resolve_critic_model(model: str | None = None) -> str:
+    """Resolve the active Gemini critic model from override, Settings, or env."""
+    if model and model.strip():
+        return model.strip()
+    val = getattr(settings, "GEMINI_CRITIC_MODEL", "")
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    env_val = os.environ.get("GEMINI_CRITIC_MODEL", "").strip()
+    return env_val or "gemini-2.5-pro"
+
+
+def _render_ppt_wireframes(pptx_path: Path, preview_dir: Path) -> list[Path]:
+    """Render clean 1280x720 Pillow wireframe previews of slides 1-4 when LibreOffice is absent."""
+    prs = Presentation(str(pptx_path))
+    slide_w = float(prs.slide_width or 1)
+    slide_h = float(prs.slide_height or 1)
+    canvas_w, canvas_h = 1280, 720
+    scale_x = canvas_w / slide_w
+    scale_y = canvas_h / slide_h
+
+    font_title = ImageFont.load_default(size=16)
+    font_body = ImageFont.load_default(size=13)
+    rendered: list[Path] = []
+
+    for idx, slide in enumerate(list(prs.slides)[:_MAX_PPT_SLIDES], start=1):
+        bg_hex = "#FFFFFF"
+        try:
+            if slide.background and slide.background.fill and slide.background.fill.fore_color:
+                rgb = slide.background.fill.fore_color.rgb
+                if rgb is not None:
+                    bg_hex = f"#{str(rgb)}"
+        except Exception:
+            pass
+
+        img = Image.new("RGB", (canvas_w, canvas_h), bg_hex)
+        draw = ImageDraw.Draw(img)
+
+        for shape in slide.shapes:
+            x1 = max(0, int((shape.left or 0) * scale_x))
+            y1 = max(0, int((shape.top or 0) * scale_y))
+            x2 = min(canvas_w - 1, max(x1 + 2, int(((shape.left or 0) + (shape.width or 0)) * scale_x)))
+            y2 = min(canvas_h - 1, max(y1 + 2, int(((shape.top or 0) + (shape.height or 0)) * scale_y)))
+
+            fill_color: str | None = None
+            outline_color = "#94A3B8"
+            try:
+                if shape.fill and shape.fill.type is not None and shape.fill.fore_color and shape.fill.fore_color.rgb:
+                    fill_color = f"#{str(shape.fill.fore_color.rgb)}"
+            except Exception:
+                pass
+            try:
+                if shape.line and shape.line.color and shape.line.color.rgb:
+                    outline_color = f"#{str(shape.line.color.rgb)}"
+            except Exception:
+                pass
+
+            if fill_color:
+                draw.rectangle([x1, y1, x2, y2], fill=fill_color, outline=outline_color, width=1)
+            else:
+                draw.rectangle([x1, y1, x2, y2], outline=outline_color, width=1)
+
+            text_lines: list[str] = []
+            text_color = "#111111"
+            if shape.has_text_frame:
+                for para in shape.text_frame.paragraphs:
+                    txt = para.text.strip()
+                    if txt:
+                        text_lines.append(txt)
+                    for run in para.runs:
+                        try:
+                            if run.font.color and run.font.color.rgb:
+                                text_color = f"#{str(run.font.color.rgb)}"
+                                break
+                        except Exception:
+                            pass
+            elif shape.has_table:
+                for row in list(shape.table.rows)[:4]:
+                    row_txt = " | ".join(cell.text.strip()[:20] for cell in row.cells)
+                    if row_txt.strip(" |"):
+                        text_lines.append(row_txt)
+
+            if text_lines:
+                snippet = "\n".join(line[:64] for line in text_lines[:4])
+                font_to_use = font_title if (y2 - y1) > 70 and len(text_lines) == 1 else font_body
+                draw.multiline_text((x1 + 8, y1 + 6), snippet, fill=text_color, font=font_to_use, spacing=4)
+
+        out_png = preview_dir / f"output_slide_{idx}.png"
+        img.save(out_png)
+        rendered.append(out_png)
+
+    return rendered
+
+
+async def render_artifact_to_pngs(
+    artifact_path: Path,
+    target_format: TargetFormat,
+    preview_dir: Path,
+) -> list[Path]:
+    """Render a built Web, APK preview, PDF, or PPTX artifact into inspectable PNGs."""
+    if not artifact_path.is_file():
+        raise FileNotFoundError(f"Generated artifact not found: {artifact_path}")
+
+    preview_dir.mkdir(parents=True, exist_ok=True)
+
+    if target_format in ("web", "apk"):
+        viewport = {"width": 390, "height": 844} if target_format == "apk" else {"width": 1440, "height": 900}
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            try:
+                context = await browser.new_context(viewport=viewport, device_scale_factor=1)
+                try:
+                    page = await context.new_page()
+                    uri = artifact_path.resolve().as_uri()
+                    try:
+                        await page.goto(uri, wait_until="networkidle", timeout=12000)
+                    except PlaywrightTimeoutError:
+                        logger.warning("Preview networkidle timed out for %s; using domcontentloaded", artifact_path)
+                        if page.url == "about:blank":
+                            await page.goto(uri, wait_until="domcontentloaded", timeout=10000)
+                        else:
+                            await page.wait_for_load_state("domcontentloaded", timeout=5000)
+
+                    await page.evaluate(
+                        "() => Promise.race([document.fonts ? document.fonts.ready : Promise.resolve(), "
+                        "new Promise(r => setTimeout(r, 1500))])"
+                    )
+                    await page.wait_for_timeout(200)
+
+                    if target_format == "apk":
+                        mobile_png = preview_dir / "output_mobile.png"
+                        await page.screenshot(path=str(mobile_png), full_page=False, animations="disabled")
+                        return [mobile_png]
+
+                    viewport_png = preview_dir / "output_viewport.png"
+                    fullpage_png = preview_dir / "output_fullpage.png"
+                    await page.screenshot(path=str(viewport_png), full_page=False, animations="disabled")
+                    await page.screenshot(path=str(fullpage_png), full_page=True, animations="disabled")
+                    with Image.open(fullpage_png) as img:
+                        if img.height > _MAX_PREVIEW_HEIGHT:
+                            img.crop((0, 0, img.width, _MAX_PREVIEW_HEIGHT)).save(fullpage_png)
+                    return [viewport_png, fullpage_png]
+                finally:
+                    await context.close()
+            finally:
+                await browser.close()
+
+    if target_format == "pdf":
+        rendered: list[Path] = []
+        with pymupdf.open(str(artifact_path)) as doc:
+            for idx in range(min(len(doc), _MAX_PDF_PAGES)):
+                pix = doc[idx].get_pixmap(dpi=150)
+                page_png = preview_dir / f"output_page_{idx + 1}.png"
+                pix.save(str(page_png))
+                rendered.append(page_png)
+        return rendered
+
+    if target_format == "ppt":
+        soffice_bin = shutil.which("soffice") or shutil.which("soffice.exe")
+        if soffice_bin:
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    subprocess.run(
+                        [
+                            soffice_bin,
+                            "--headless",
+                            "--convert-to",
+                            "pdf",
+                            "--outdir",
+                            tmp_dir,
+                            str(artifact_path),
+                        ],
+                        check=True,
+                        capture_output=True,
+                        timeout=60,
+                    )
+                    pdf_file = Path(tmp_dir) / f"{artifact_path.stem}.pdf"
+                    if pdf_file.is_file():
+                        rendered_slides: list[Path] = []
+                        pdf_doc = pypdfium2.PdfDocument(str(pdf_file))
+                        try:
+                            for idx in range(min(len(pdf_doc), _MAX_PPT_SLIDES)):
+                                bitmap = pdf_doc[idx].render(scale=150 / 72.0)
+                                pil_img = bitmap.to_pil()
+                                out_png = preview_dir / f"output_slide_{idx + 1}.png"
+                                pil_img.save(str(out_png))
+                                rendered_slides.append(out_png)
+                        finally:
+                            pdf_doc.close()
+                        if rendered_slides:
+                            return rendered_slides
+            except Exception as exc:
+                logger.warning("LibreOffice PPTX preview conversion failed (%s); falling back to wireframes", exc)
+        else:
+            logger.info(
+                "LibreOffice (soffice) not found on PATH; generating Pillow wireframe slide previews. "
+                "Install LibreOffice for full fidelity via: winget install TheDocumentFoundation.LibreOffice"
+            )
+        return _render_ppt_wireframes(artifact_path, preview_dir)
+
+    raise ValueError(f"Unsupported target_format for preview rendering: {target_format!r}")
+
+
+def _build_critique_prompt(spec: DesignSpec, user_prompt: str, output_count: int, ref_count: int) -> str:
+    """Build the impeccable-grade multimodal visual critique prompt."""
+    anti_slop = "\n".join(f"  - {r}" for r in spec.anti_slop_rules)
+    return (
+        "You are an exacting Design Critic performing an impartial, impeccable-grade visual audit.\n"
+        f"You are given {output_count} rendered preview image(s) of the generated `{spec.target_format}` artifact "
+        f"followed by {ref_count} reference screenshot(s) from the target niche.\n\n"
+        f"NICHE: {spec.niche}\n"
+        f"USER BRIEF: {user_prompt.strip()}\n"
+        f"EXPECTED PALETTE: bg={spec.palette.bg}, surface={spec.palette.surface}, ink={spec.palette.ink}, "
+        f"muted={spec.palette.muted}, accent={spec.palette.accent}, border={spec.palette.border}\n"
+        f"EXPECTED TYPOGRAPHY: display={spec.typography.display_font}, body={spec.typography.body_font}, "
+        f"mono={spec.typography.mono_font}\n"
+        f"EXPECTED CADENCE: {', '.join(spec.section_cadence)}\n"
+        f"ANTI-SLOP RULES:\n{anti_slop or '  - Zero generic AI slop.'}\n\n"
+        "EVALUATION RUBRIC (audit ruthlessly):\n"
+        "1. Reference craft fidelity: does the artifact honor the DesignSpec typography hierarchy, spacing rhythm, "
+        "surface tonal discipline, and 60/30/10 color restraint without drifting to default styling?\n"
+        "2. AI slop detection: flag any generic purple/indigo-to-cyan gradients, identical 3-column emoji icon cards, "
+        "neon glow blobs, low text contrast (<4.5:1), cramped padding, or cliché marketing copy ('Unlock the future of...').\n"
+        "3. Layout defects: check for clipped or overlapping text, horizontal overflow, broken alignment, empty dead space, "
+        "unbalanced columns, or unreadable small labels.\n\n"
+        "SCORING CALIBRATION:\n"
+        "- 9-10: Publication-grade craft, crisp hierarchy, zero slop, zero layout defects.\n"
+        "- 8: Strong craft with at most minor polish suggestions (no high-severity defects).\n"
+        "- 1-7: Visible slop tells, contrast failures, layout crowding/overlap, or weak hierarchy — provide concrete `exact_fix` instructions.\n"
+        "Return ONLY valid JSON matching the CritiqueResult schema."
+    )
+
+
+def critique_output(
+    output_pngs: list[Path],
+    refs: list[ExtractedStyles],
+    spec: DesignSpec,
+    user_prompt: str,
+    model: str | None = None,
+    client: genai.Client | None = None,
+) -> CritiqueResult:
+    """Critique rendered output previews against references and DesignSpec using Gemini."""
+    if not output_pngs:
+        raise ValueError("output_pngs must contain at least one rendered preview PNG.")
+
+    active_client = get_genai_client(client)
+    active_model = _resolve_critic_model(model)
+
+    output_parts: list[types.Part] = []
+    for png_path in output_pngs[:_MAX_CRITIQUE_IMAGES]:
+        if png_path.is_file():
+            output_parts.append(_prepare_image_part(png_path))
+    if not output_parts:
+        raise FileNotFoundError("None of the provided output_pngs exist on disk.")
+
+    cache_entry_dir = get_cache_dir(spec.target_format, spec.niche)
+    ref_parts: list[types.Part] = []
+    for ref in refs:
+        if len(ref_parts) >= _MAX_CRITIQUE_IMAGES:
+            break
+        for raw_shot in ref.screenshot_paths:
+            if len(ref_parts) >= _MAX_CRITIQUE_IMAGES:
+                break
+            resolved = _resolve_screenshot_path(raw_shot, None, cache_entry_dir)
+            if resolved is not None:
+                try:
+                    ref_parts.append(_prepare_image_part(resolved))
+                except Exception as exc:
+                    logger.warning("Skipping unreadable reference PNG %s: %s", resolved, exc)
+
+    prompt = _build_critique_prompt(spec, user_prompt, len(output_parts), len(ref_parts))
+    contents: list[Any] = [prompt, *output_parts, *ref_parts]
+
+    response = active_client.models.generate_content(
+        model=active_model,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=CritiqueResult,
+            temperature=0.2,
+        ),
+    )
+
+    raw_json = getattr(response, "text", None)
+    if not raw_json or not str(raw_json).strip():
+        raise ValueError("Gemini critic returned an empty response.")
+
+    result = CritiqueResult.model_validate_json(str(raw_json))
+    deterministic_passed = (result.score >= 8) and not any(
+        issue.severity == "high" for issue in result.issues
+    )
+    return result.model_copy(update={"passed": deterministic_passed})
+
+
+__all__ = [
+    "render_artifact_to_pngs",
+    "critique_output",
+]
