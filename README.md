@@ -112,6 +112,16 @@ Run from inside `refcraft-agent/` using `.\.venv\Scripts\refcraft.exe` (or `refc
 
 Outputs and `report.json` are saved under `./outputs/<timestamp>_<format>_<niche>/`.
 
+### Local Web UI Workbench
+
+Browse past runs, preview screenshots, inspect DesignSpecs/critiques, and launch new builds from your browser:
+
+```powershell
+.\.venv\Scripts\refcraft.exe ui --host 127.0.0.1 --port 8780
+```
+
+Non-loopback bindings refuse to start unless `REFCRAFT_HTTP_TOKEN` is set in `.env`.
+
 ---
 
 ## Using RefCraft across Antigravity, Claude & ChatGPT

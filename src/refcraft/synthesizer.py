@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 from google import genai
 from google.genai import types
 from PIL import Image
 
-from refcraft.builders.base import generate_content_with_retry, redact_sensitive_text
+from refcraft.builders.base import generate_content_with_retry, redact_sensitive_text, strip_code_fences
 from refcraft.cache import get_cache_dir
 from refcraft.config import PROJECT_ROOT, Settings, settings
 from refcraft.schemas import DesignSpec, ExtractedStyles, TargetFormat
@@ -21,6 +23,22 @@ logger = logging.getLogger(__name__)
 
 _MAX_IMAGES_PER_REF = 2
 _MAX_TOTAL_IMAGES = 6
+_BARE_HEX_RE = re.compile(r"^[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3})?$")
+
+
+def _normalize_design_spec_payload(raw_text: str) -> DesignSpec:
+    """Parse DesignSpec JSON (stripping fences and adding missing '#' on hex palette values)."""
+    cleaned = strip_code_fences(raw_text)
+    payload = json.loads(cleaned)
+    if isinstance(payload, dict) and isinstance(payload.get("palette"), dict):
+        palette = dict(payload["palette"])
+        for key, val in palette.items():
+            if isinstance(val, str):
+                candidate = val.strip()
+                if _BARE_HEX_RE.match(candidate):
+                    palette[key] = f"#{candidate.upper()}"
+        payload["palette"] = palette
+    return DesignSpec.model_validate(payload)
 
 _FORMAT_TOKEN_GUIDANCE: dict[TargetFormat, str] = {
     "web": (
@@ -273,7 +291,7 @@ def synthesize_design_spec(
     if not raw_text or not str(raw_text).strip():
         raise ValueError("Gemini returned an empty response while synthesizing DesignSpec.")
 
-    spec = DesignSpec.model_validate_json(str(raw_text))
+    spec = _normalize_design_spec_payload(str(raw_text))
     if not spec.reference_urls and refs:
         spec = spec.model_copy(update={"reference_urls": [ref.url for ref in refs]})
 

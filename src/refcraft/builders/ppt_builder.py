@@ -12,7 +12,7 @@ from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Inches, Pt
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from refcraft.builders.base import (
     format_critique_patch,
@@ -30,6 +30,45 @@ _MARGIN_X = Inches(0.7)
 _CONTENT_W = Inches(11.933)
 
 
+class MetricItem(BaseModel):
+    """Structured KPI label/value pair compatible with Gemini Developer API schemas."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    label: str = Field(default="Metric", description="Short descriptive metric label.")
+    value: str = Field(default="—", description="Formatted numeric or KPI value.")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_legacy_dict(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        lowered = {str(k).strip().lower(): str(v).strip() for k, v in data.items() if str(v).strip()}
+        value = (
+            lowered.get("value")
+            or lowered.get("stat")
+            or lowered.get("metric")
+            or lowered.get("number")
+            or ""
+        )
+        label = (
+            lowered.get("label")
+            or lowered.get("name")
+            or lowered.get("title")
+            or lowered.get("key")
+            or lowered.get("description")
+            or ""
+        )
+        if value or label:
+            return {"label": label or "Metric", "value": value or "—"}
+        items = [(str(k).strip(), str(v).strip()) for k, v in data.items() if str(v).strip()]
+        if len(items) == 1:
+            return {"label": items[0][0], "value": items[0][1]}
+        if len(items) >= 2:
+            return {"label": items[0][1], "value": items[1][1]}
+        return {"label": "Metric", "value": "—"}
+
+
 class SlideItem(BaseModel):
     """Structured content definition for a single widescreen slide archetype."""
 
@@ -41,9 +80,9 @@ class SlideItem(BaseModel):
     title: str = Field(description="Declarative action headline for the slide.")
     subtitle: str = Field(default="", description="Concise supporting subheadline or context.")
     bullets: list[str] = Field(default_factory=list, description="Crisp executive bullet points.")
-    metrics: list[dict[str, str]] = Field(
+    metrics: list[MetricItem] = Field(
         default_factory=list,
-        description="Metric pairs as {'label': ..., 'value': ...} dicts.",
+        description="Metric pairs with label and value fields.",
     )
     table_rows: list[list[str]] = Field(
         default_factory=list,
@@ -184,32 +223,12 @@ def _add_bullets_block(
         body.font.color.rgb = ink_rgb
 
 
-def _extract_metric_pair(metric: dict[str, str]) -> tuple[str, str]:
-    """Normalize a flexible metric dict into (value, label)."""
-    lowered = {str(k).strip().lower(): str(v).strip() for k, v in metric.items() if str(v).strip()}
-    value = (
-        lowered.get("value")
-        or lowered.get("stat")
-        or lowered.get("metric")
-        or lowered.get("number")
-        or ""
-    )
-    label = (
-        lowered.get("label")
-        or lowered.get("name")
-        or lowered.get("title")
-        or lowered.get("key")
-        or lowered.get("description")
-        or ""
-    )
-    if value and label:
-        return value, label
-    items = [(str(k).strip(), str(v).strip()) for k, v in metric.items() if str(v).strip()]
-    if len(items) == 1:
-        return items[0][1], items[0][0]
-    if len(items) >= 2:
-        return items[1][1], items[0][1]
-    return "—", "Metric"
+def _extract_metric_pair(metric: MetricItem | dict[str, str]) -> tuple[str, str]:
+    """Normalize a flexible metric entry into (value, label)."""
+    if isinstance(metric, MetricItem):
+        return (metric.value or "—", metric.label or "Metric")
+    coerced = MetricItem.model_validate(metric)
+    return (coerced.value or "—", coerced.label or "Metric")
 
 
 def _render_slide_header(
@@ -737,6 +756,7 @@ def build_ppt(
 
 
 __all__ = [
+    "MetricItem",
     "SlideItem",
     "DeckPlan",
     "build_ppt",

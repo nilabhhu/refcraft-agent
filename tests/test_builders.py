@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -335,3 +336,10 @@ def test_build_apk_writes_compose_files_and_preview_html(tmp_path: Path) -> None
     assert "--bg: #F6F5F1;" in preview_text
     assert "--accent: #C8461E;" in preview_text
     assert "--radius-card: 12px;" in preview_text
+
+
+def test_structured_output_schemas_forbid_additional_properties() -> None:
+    from refcraft.schemas import CritiqueResult, DesignSpec
+
+    for model_cls in (DeckPlan, ApkUiBundle, DesignSpec, CritiqueResult):
+        assert "additionalProperties" not in json.dumps(model_cls.model_json_schema())

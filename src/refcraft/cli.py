@@ -217,4 +217,21 @@ def serve_mcp_command(
         run_http(host=host, port=port)
 
 
+@app.command("ui")
+def ui_command(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host for local dashboard UI."),
+    port: int = typer.Option(8780, "--port", min=1, max=65535, help="Bind port for local dashboard UI."),
+    no_open: bool = typer.Option(False, "--no-open", help="Do not automatically open the browser tab."),
+) -> None:
+    """Launch the local RefCraft Web UI workbench to browse outputs and trigger builds."""
+    from refcraft.dashboard import run_dashboard
+
+    console.print(f"Starting RefCraft Workbench UI on http://{host}:{port}/")
+    try:
+        run_dashboard(host=host, port=port, open_browser=not no_open)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=2) from exc
+
+
 __all__ = ["app"]

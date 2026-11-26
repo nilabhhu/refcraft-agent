@@ -229,3 +229,19 @@ def test_synthesize_design_spec_with_mock_client_writes_json_and_caps_images(tmp
     image_parts = contents[1:]
     assert len(image_parts) == 6
     assert all(isinstance(part, types.Part) for part in image_parts)
+
+
+def test_synthesize_normalizes_bare_hex_palette_colors(tmp_path: Path) -> None:
+    bare_json = _sample_spec_json().replace("#F6F5F1", "FAFAF8").replace("#FFFFFF", "ffffff")
+    fake_client = _FakeGenAIClient(bare_json)
+    spec = synthesize_design_spec(
+        niche="Clean energy Series B deck",
+        target_format="ppt",
+        user_prompt="5-slide deck",
+        refs=[],
+        out_dir=tmp_path,
+        model="gemini-4-hydrogen",
+        client=fake_client,  # type: ignore[arg-type]
+    )
+    assert spec.palette.bg == "#FAFAF8"
+    assert spec.palette.surface == "#FFFFFF"
