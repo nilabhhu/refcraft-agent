@@ -301,19 +301,29 @@ def _build_critique_prompt(spec: DesignSpec, user_prompt: str, output_count: int
         "surface tonal discipline, and 60/30/10 color restraint without drifting to default styling?\n"
         "2. AI slop detection: flag any generic purple/indigo-to-cyan gradients, identical 3-column emoji icon cards, "
         "neon glow blobs, low text contrast (<4.5:1), cramped padding, or cliché marketing copy ('Unlock the future of...').\n"
-        "3. Layout defects: check for clipped or overlapping text, horizontal overflow, broken alignment, empty dead space, "
+        "3. Anti-CRUD / Editorial Authenticity Check: scrutinize the layout carefully — if the page looks like a "
+        "generic Tailwind/shadcn admin table, a stacked row of bordered filter-pill buttons, a Zomato/SaaS delivery card "
+        "template wrapping every listing/dish in identical white bordered rectangles, or robotic 3-noun AI cliché copy "
+        "('Artisan ...', '& Ember', 'Menu Table 07'), add `'boxy_crud_cards'`, `'boxy_filter_bar'`, or "
+        "`'robotic_ai_copy'` to `slop_detected`, cap `score <= 6`, and set `passed = false` so the next round redesigns "
+        "with borderless editorial tabs and open hairline-divided typography rows.\n"
+        "4. Layout defects: check for clipped or overlapping text, horizontal overflow, broken alignment, empty dead space, "
         "unbalanced columns, or unreadable small labels.\n"
-        "4. Reverse-Recognizability / Clone-Risk Audit: compare the rendered output PNGs side-by-side against each "
+        "5. Reverse-Recognizability / Clone-Risk Audit: compare the rendered output PNGs side-by-side against each "
         "reference screenshot. Score `clone_risk_score` from 0 (completely original inspired-by design) to 10 "
         "(obvious recognizable clone) and list any derivative similarities in `clone_flags` — specifically flag "
         "copied hero geometry, matching navigation bar structure, near-identical brand colors, copied font pairings, "
         "or parallel section/copy patterns.\n\n"
         "SCORING CALIBRATION:\n"
-        "- 9-10: Publication-grade craft, crisp hierarchy, zero slop, zero layout defects, clone_risk_score <= 2.\n"
-        "- 8: Strong craft with at most minor polish suggestions (no high-severity defects, clone_risk_score <= 4).\n"
-        "- 1-7: Visible slop tells, contrast failures, layout crowding/overlap, weak hierarchy, or clone risk >= 5 — provide concrete `exact_fix` instructions.\n"
+        "- 9-10: Publication-grade craft, authentic brand-native composition, zero slop, zero layout defects, clone_risk_score <= 2.\n"
+        "- 8: Strong craft with at most minor polish suggestions (no high-severity defects, zero boxy CRUD/filter slop, clone_risk_score <= 4).\n"
+        "- 1-7: Visible slop tells (including 'boxy_crud_cards', 'boxy_filter_bar', 'robotic_ai_copy'), contrast failures, "
+        "layout crowding/overlap, weak hierarchy, or clone risk >= 5 — provide concrete `exact_fix` instructions.\n"
         "Return ONLY valid JSON matching the CritiqueResult schema (including `clone_risk_score` and `clone_flags`)."
     )
+
+
+_EDITORIAL_SLOP_MARKERS = frozenset({"boxy_crud_cards", "boxy_filter_bar", "robotic_ai_copy"})
 
 
 def critique_output(
@@ -407,11 +417,33 @@ def critique_output(
             seen_keys.add(clone_key)
             merged_issues.append(clone_issue)
 
+    normalized_slop = {item.strip().lower() for item in result.slop_detected}
+    detected_editorial_slop = sorted(_EDITORIAL_SLOP_MARKERS.intersection(normalized_slop))
+    if detected_editorial_slop:
+        slop_issue = CritiqueIssue(
+            severity="high",
+            area="layout_authenticity",
+            problem=f"Generic CRUD/template slop flagged: {', '.join(detected_editorial_slop)}.",
+            exact_fix=(
+                "Eliminate bordered filter button rows and boxed item cards; redesign with borderless editorial tab "
+                "navigation, open hairline-divided 2-column rows, understated inline controls, and natural human copy."
+            ),
+        )
+        slop_key = (slop_issue.area.lower(), slop_issue.problem.lower())
+        if slop_key not in seen_keys:
+            seen_keys.add(slop_key)
+            merged_issues.append(slop_issue)
+
     has_det_high = any(getattr(it, "severity", "") == "high" for it in (deterministic_issues or ()))
-    effective_score = min(result.score, 6) if (has_det_high or has_clone_risk) else result.score
+    effective_score = (
+        min(result.score, 6)
+        if (has_det_high or has_clone_risk or bool(detected_editorial_slop))
+        else result.score
+    )
     deterministic_passed = (
         (effective_score >= 8)
         and not has_clone_risk
+        and not detected_editorial_slop
         and not any(issue.severity == "high" for issue in merged_issues)
     )
     return result.model_copy(

@@ -18,6 +18,10 @@ logger = logging.getLogger(__name__)
 
 _STYLE_SCRIPT_RE = re.compile(r"<(?:style|script)\b[^>]*>.*?</(?:style|script)>", re.IGNORECASE | re.DOTALL)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_LEAF_TEXT_RE = re.compile(r"<(?:p|li|span|div|dd)\b[^>]*>([^<>]{12,110})</(?:p|li|span|div|dd)>", re.IGNORECASE)
+_BUZZWORD_RE = re.compile(r"(?:\bartisan\b|\belevated\b|\bcurated\b|&\s*ember\b)", re.IGNORECASE)
+_CRAFTED_RE = re.compile(r"\bcrafted\b", re.IGNORECASE)
+_DB_HEADER_RE = re.compile(r"\b(?:menu|catalog|section)\s+table\s+0?\d+\b", re.IGNORECASE)
 _SLOP_PHRASES = (
     "unlock the future",
     "next-gen ai platform",
@@ -26,6 +30,77 @@ _SLOP_PHRASES = (
     "empower your team today",
     "revolutionize your",
 )
+
+_DOM_BOX_SLOP_JS = """() => {
+    const parseRgba = (raw) => {
+        if (!raw || raw === "transparent" || raw === "none") return [0, 0, 0, 0];
+        const m = raw.match(/rgba?\\(\\s*(\\d+(?:\\.\\d+)?)[,\\s]+(\\d+(?:\\.\\d+)?)[,\\s]+(\\d+(?:\\.\\d+)?)(?:[,/\\s]+([\\d.]+%?))?\\s*\\)/i);
+        if (!m) return [0, 0, 0, 1];
+        let a = 1;
+        if (m[4] !== undefined) {
+            a = m[4].endsWith("%") ? parseFloat(m[4]) / 100 : parseFloat(m[4]);
+        }
+        return [Math.round(parseFloat(m[1])), Math.round(parseFloat(m[2])), Math.round(parseFloat(m[3])), a];
+    };
+    const isSameRgba = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && Math.abs(a[3] - b[3]) <= 0.05;
+    const hasRectBorder = (st) => {
+        const sides = [
+            [st.borderTopWidth, st.borderTopStyle, st.borderTopColor],
+            [st.borderRightWidth, st.borderRightStyle, st.borderRightColor],
+            [st.borderBottomWidth, st.borderBottomStyle, st.borderBottomColor],
+            [st.borderLeftWidth, st.borderLeftStyle, st.borderLeftColor],
+        ];
+        return sides.every(([w, s, c]) => parseFloat(w || "0") >= 0.5 && s !== "none" && s !== "hidden" && parseRgba(c)[3] > 0.05);
+    };
+
+    const bodyBg = parseRgba(window.getComputedStyle(document.body || document.documentElement).backgroundColor);
+    const pageBg = bodyBg[3] <= 0.05
+        ? parseRgba(window.getComputedStyle(document.documentElement).backgroundColor)
+        : bodyBg;
+    const effectivePageBg = pageBg[3] <= 0.05 ? [255, 255, 255, 1] : pageBg;
+
+    let maxBoxedCards = 0;
+    const containers = Array.from(document.querySelectorAll("div, ul, ol, section, main"));
+    for (const container of containers) {
+        if (container.closest(".rc-scroll-band")) continue;
+        const cs = window.getComputedStyle(container);
+        if (cs.display !== "grid" && cs.display !== "flex" && cs.display !== "inline-grid" && cs.display !== "inline-flex") {
+            continue;
+        }
+        const children = Array.from(container.children).filter((ch) => {
+            const r = ch.getBoundingClientRect();
+            return r.width > 40 && r.height > 28;
+        });
+        if (children.length <= 6) continue;
+        let boxed = 0;
+        for (const ch of children) {
+            const st = window.getComputedStyle(ch);
+            const bg = parseRgba(st.backgroundColor);
+            if (hasRectBorder(st) && bg[3] > 0.05 && !isSameRgba(bg, effectivePageBg)) {
+                boxed += 1;
+            }
+        }
+        if (boxed > maxBoxedCards) maxBoxedCards = boxed;
+    }
+
+    let maxBoxedFilterButtons = 0;
+    const barCandidates = Array.from(document.querySelectorAll("nav, div, header, section, ul"));
+    for (const bar of barCandidates) {
+        if (bar.closest(".rc-scroll-band")) continue;
+        const buttons = Array.from(bar.querySelectorAll(":scope > button, :scope > div > button, :scope > li > button"));
+        if (buttons.length <= 6) continue;
+        let borderedBtns = 0;
+        for (const btn of buttons) {
+            const r = btn.getBoundingClientRect();
+            if (r.width <= 12 || r.height <= 12 || r.height > 68 || r.width > 320) continue;
+            const st = window.getComputedStyle(btn);
+            if (hasRectBorder(st)) borderedBtns += 1;
+        }
+        if (borderedBtns > maxBoxedFilterButtons) maxBoxedFilterButtons = borderedBtns;
+    }
+
+    return { maxBoxedCards, maxBoxedFilterButtons };
+}"""
 _PURPLE_CYAN_GRADIENT_RE = re.compile(
     r"(?:from-(?:purple|indigo|violet)-[456]00[^\"']*to-(?:cyan|sky|teal)-[456]00"
     r"|linear-gradient\([^)]*(?:#(?:7c3aed|8b5cf6|a855f7|6366f1)[^)]*#(?:06b6d4|22d3ee|0ea5e9)|"
@@ -220,6 +295,46 @@ def audit_html_slop(html_text: str, spec: DesignSpec | None = None) -> list[Crit
                 )
             )
 
+    buzzword_hits = _BUZZWORD_RE.findall(visible_text)
+    crafted_hits = _CRAFTED_RE.findall(visible_text)
+    db_header_hits = _DB_HEADER_RE.findall(visible_text)
+    if len(buzzword_hits) >= 2 or (len(buzzword_hits) + len(crafted_hits)) >= 4 or db_header_hits:
+        sample_terms = sorted({m.strip() for m in [*buzzword_hits, *db_header_hits][:4]})
+        issues.append(
+            CritiqueIssue(
+                severity="medium",
+                area="Copy craft",
+                problem=(
+                    f"Repetitive robotic AI cliché copy detected ({', '.join(sample_terms) or 'buzzword repetition'})."
+                ),
+                exact_fix=(
+                    "Rewrite repetitive 'Artisan'/'Elevated'/'Curated'/'& Ember' or table-code phrasing into warm, "
+                    "specific human editorial copy with varied sentence rhythm."
+                ),
+            )
+        )
+
+    three_part_list_count = 0
+    for match in _LEAF_TEXT_RE.finditer(_STYLE_SCRIPT_RE.sub(" ", html_text)):
+        fragment = " ".join(match.group(1).split())
+        parts = [p.strip() for p in fragment.rstrip(".").split(",") if p.strip()]
+        if len(parts) == 3 and all(1 <= len(p.split()) <= 5 for p in parts):
+            three_part_list_count += 1
+    if three_part_list_count > 4:
+        issues.append(
+            CritiqueIssue(
+                severity="medium",
+                area="Copy craft",
+                problem=(
+                    f"Detected {three_part_list_count} formulaic 3-part comma-list micro-descriptions across items."
+                ),
+                exact_fix=(
+                    "Vary sentence structure across item descriptions with natural phrases rather than repeating "
+                    "3-noun comma lists on every row."
+                ),
+            )
+        )
+
     anti_slop_joined = " ".join(spec.anti_slop_rules).lower() if spec else ""
     if ("gradient" in anti_slop_joined or spec is None) and _PURPLE_CYAN_GRADIENT_RE.search(html_text):
         issues.append(
@@ -234,8 +349,68 @@ def audit_html_slop(html_text: str, spec: DesignSpec | None = None) -> list[Crit
     return issues
 
 
+def _box_slop_issues_from_metrics(metrics: dict[str, int]) -> list[CritiqueIssue]:
+    """Translate DOM box/filter metrics into structured layout_authenticity CritiqueIssues."""
+    found: list[CritiqueIssue] = []
+    boxed_cards = int(metrics.get("maxBoxedCards", 0))
+    boxed_btns = int(metrics.get("maxBoxedFilterButtons", 0))
+    if boxed_cards > 6:
+        found.append(
+            CritiqueIssue(
+                severity="high" if boxed_cards >= 9 else "medium",
+                area="layout_authenticity",
+                problem=(
+                    f"Detected {boxed_cards} repetitive sibling grid items with both solid outer borders and "
+                    "non-canvas background fills (boxy CRUD card grid)."
+                ),
+                exact_fix=(
+                    "Remove enclosed card borders/boxes on repeating items and switch to borderless editorial "
+                    "typography rows separated only by 1px horizontal hairline dividers."
+                ),
+            )
+        )
+    if boxed_btns > 6:
+        found.append(
+            CritiqueIssue(
+                severity="high" if boxed_cards > 6 else "medium",
+                area="layout_authenticity",
+                problem=(
+                    f"Detected {boxed_btns} adjacent rectangular bordered buttons in a filter/tab bar (boxy toolbar)."
+                ),
+                exact_fix=(
+                    "Replace outlined rectangular filter buttons with a single borderless horizontal typographic tab "
+                    "strip using an active underline indicator and understated inline secondary toggles."
+                ),
+            )
+        )
+    return found
+
+
+async def audit_web_dom_slop(html_path: Path) -> list[CritiqueIssue]:
+    """Run Playwright DOM Box-Slop audit checking for repetitive boxed CRUD cards and bordered filter bars."""
+    if not html_path.is_file():
+        return []
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            context = await browser.new_context(viewport={"width": 1440, "height": 900}, device_scale_factor=1)
+            try:
+                page = await context.new_page()
+                try:
+                    await page.goto(html_path.resolve().as_uri(), wait_until="domcontentloaded", timeout=10000)
+                except PlaywrightTimeoutError:
+                    return []
+                metrics = await page.evaluate(_DOM_BOX_SLOP_JS)
+                return _box_slop_issues_from_metrics(metrics)
+            finally:
+                await context.close()
+        finally:
+            await browser.close()
+
+
 async def audit_html_dom(html_path: Path, target_format: TargetFormat) -> list[CritiqueIssue]:
-    """Verify horizontal overflow, broken images, and rendered text visibility in Chromium."""
+    """Verify horizontal overflow, broken images, visible text, and DOM Box-Slop in Chromium."""
     if not html_path.is_file():
         return []
 
@@ -305,6 +480,9 @@ async def audit_html_dom(html_path: Path, target_format: TargetFormat) -> list[C
                                 exact_fix="Render complete HTML content inside visible body containers.",
                             )
                         )
+                    if target_format == "web" and vp["width"] == 1440:
+                        box_metrics = await page.evaluate(_DOM_BOX_SLOP_JS)
+                        issues.extend(_box_slop_issues_from_metrics(box_metrics))
                 finally:
                     await context.close()
         finally:
@@ -426,6 +604,7 @@ __all__ = [
     "audit_palette_contrast",
     "audit_html_slop",
     "audit_html_dom",
+    "audit_web_dom_slop",
     "audit_pptx_geometry",
     "run_deterministic_quality_gate",
 ]

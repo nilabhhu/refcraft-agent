@@ -154,6 +154,28 @@ def _format_ref_block(index: int, ref: ExtractedStyles) -> str:
     )
 
 
+_CORE_ANTI_SLOP_BANS: tuple[str, ...] = (
+    "No boxy filter or tab bars: ban stacked rows of bordered rectangular buttons; use borderless editorial tab strips with an active underline and a minimal bottom-border-only search trigger.",
+    "No box-in-a-box CRUD card grids: ban wrapping every catalog, menu, or listing item in identical bordered white rectangles; use open borderless 2-column hairline-divided rows and unframed asymmetric visuals.",
+    "No robotic AI copywriting: ban formulaic 3-noun comma lists, buzzwords ('Artisan', 'Curated', 'Crafted', 'Elevated', '& Ember'), and database-style labels ('Menu Table 07'); write warm, varied human copy.",
+)
+
+
+def _ensure_anti_slop_baseline(spec: DesignSpec) -> DesignSpec:
+    """Guarantee every synthesized DesignSpec includes anti-boxy and human-copy guardrails."""
+    existing = list(spec.anti_slop_rules)
+    joined = " ".join(existing).lower()
+    checks = (
+        ("boxy filter", _CORE_ANTI_SLOP_BANS[0]),
+        ("crud card", _CORE_ANTI_SLOP_BANS[1]),
+        ("robotic ai copy", _CORE_ANTI_SLOP_BANS[2]),
+    )
+    additions = [rule for marker, rule in checks if marker not in joined]
+    if not additions:
+        return spec
+    return spec.model_copy(update={"anti_slop_rules": [*existing, *additions]})
+
+
 def _build_synthesis_prompt(
     niche: str,
     target_format: TargetFormat,
@@ -187,10 +209,11 @@ def _build_synthesis_prompt(
         "elevation over muddy drop shadows), and ~10% to a single restrained `accent` paired with `accent_ink`. "
         "Enforce WCAG AA contrast (at least 4.5:1) between `ink` and both `bg` and `surface`, as well as "
         "between `accent_ink` and `accent`.\n"
-        "3. Hard Anti-Slop Bans: populate `anti_slop_rules` with concrete, enforceable prohibitions against "
-        "generic purple/indigo-to-cyan gradients, identical 3-column emoji icon card grids, floating neon glow "
-        "blobs, generic filler slogans (e.g., 'Unlock the future of...', 'Next-gen AI platform'), and noisy "
-        "heavy borders — unless explicitly justified by the inspected references.\n"
+        "3. Hard Anti-Slop Bans: populate `anti_slop_rules` with concrete, enforceable prohibitions covering ALL of these:\n"
+        "   - Classic visual slop: generic purple/indigo-to-cyan gradients, identical 3-column emoji icon card grids, floating neon glow blobs, and noisy heavy borders.\n"
+        "   - Boxy Filter/Tab Bars: stacked rows of bordered rectangular buttons (`border` boxes around `All`, categories, and sub-filters). Require borderless editorial tab strips (active hairline underline or subtle typographic weight/color shift) with a minimal bottom-border-only search trigger.\n"
+        "   - Box-in-a-Box Card Grids: wrapping every item in identical white bordered rectangular `<div>` cards inside a rigid 3-column CRUD grid. Require domain-native spatial layouts (e.g., open borderless 2-column editorial rows separated by fine horizontal hairline rules, asymmetric featured photography without heavy outer frames, and understated inline actions instead of bulky dark button + bordered-icon-box pairs).\n"
+        "   - Robotic AI Copywriting: formulaic 3-ingredient comma lists ('Artisan X, Y glaze, spiced Z.'), cliché buzzwords ('Artisan', 'Curated', 'Crafted', 'Elevated', '& Ember'), and database-like headers ('Menu Table 07'). Require warm, natural, human-sounding editorial copy with varied sentence rhythm.\n"
         f"4. Format-aware tokens: {format_guidance}\n"
         "5. Source Transparency & Anti-Cloning Accountability: populate `DesignSpec.source_notes` with one entry "
         "per inspected reference URL specifying `url`, `dimension_borrowed` (one of `spacing_grid`, `type_scale`, "
@@ -309,6 +332,7 @@ def synthesize_design_spec(
     spec = _normalize_design_spec_payload(str(raw_text))
     spec = enforce_palette_originality(spec, refs)
     spec = auto_fix_palette_contrast(spec)
+    spec = _ensure_anti_slop_baseline(spec)
     if not spec.reference_urls and refs:
         spec = spec.model_copy(update={"reference_urls": [ref.url for ref in refs]})
 
