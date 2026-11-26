@@ -104,6 +104,13 @@ _SCROLL_CSS = """<style id="refcraft-scroll-styles">
   text-transform: uppercase;
   line-height: 1.2;
 }
+.rc-accent-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: var(--accent);
+  flex: none;
+}
 .rc-scroll-controls {
   display: inline-flex;
   flex-wrap: wrap;
@@ -122,6 +129,69 @@ _SCROLL_CSS = """<style id="refcraft-scroll-styles">
   color: var(--accent-ink);
   border-color: var(--accent);
 }
+.rc-kinetic-stage {
+  position: absolute;
+  inset: 4.5rem clamp(1.25rem, 4vw, 3.5rem) clamp(10.5rem, 22vh, 13.5rem) clamp(1.25rem, 4vw, 3.5rem);
+  display: grid;
+  place-items: center start;
+  pointer-events: none;
+  z-index: 2;
+}
+.rc-kinetic-beat {
+  grid-area: 1 / 1;
+  max-width: min(46rem, 100%);
+  padding: clamp(0.85rem, 2vw, 1.5rem) clamp(1rem, 2.5vw, 1.75rem);
+  border-radius: var(--radius-card, 16px);
+  background: radial-gradient(
+    120% 140% at 18% 50%,
+    color-mix(in srgb, var(--bg) 78%, transparent) 0%,
+    color-mix(in srgb, var(--bg) 42%, transparent) 68%,
+    transparent 100%
+  );
+  opacity: 0;
+  transform: translate3d(0, 28px, 0);
+  will-change: transform, opacity;
+}
+.rc-kinetic-eyebrow {
+  display: inline-block;
+  margin-bottom: 0.45rem;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--accent);
+  will-change: transform, opacity;
+}
+.rc-kinetic-headline {
+  margin: 0 0 0.5rem 0;
+  font-family: var(--font-display);
+  font-size: clamp(1.75rem, 4.4vw, 3.75rem);
+  line-height: 1.04;
+  letter-spacing: -0.025em;
+  color: var(--ink);
+  text-shadow: 0 2px 24px color-mix(in srgb, var(--bg) 70%, transparent);
+  will-change: transform, opacity, clip-path;
+}
+.rc-kinetic-divider {
+  width: min(8rem, 40%);
+  height: 2px;
+  margin: 0 0 0.6rem 0;
+  background: var(--accent);
+  transform-origin: left center;
+  transform: scaleX(0.2);
+  will-change: transform;
+}
+.rc-kinetic-subtext {
+  margin: 0;
+  max-width: 38ch;
+  font-family: var(--font-body);
+  font-size: clamp(0.92rem, 1.3vw, 1.08rem);
+  line-height: 1.45;
+  color: var(--ink);
+  opacity: 0.9;
+  will-change: transform, opacity;
+}
 .rc-scroll-card {
   position: absolute;
   left: clamp(0.875rem, 2vw, 1.5rem);
@@ -134,7 +204,7 @@ _SCROLL_CSS = """<style id="refcraft-scroll-styles">
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
   color: var(--ink);
-  z-index: 2;
+  z-index: 3;
 }
 .rc-scroll-card-title {
   margin: 0 0 0.35rem 0;
@@ -176,6 +246,9 @@ _SCROLL_CSS = """<style id="refcraft-scroll-styles">
     min-height: 380px;
     border-radius: 18px;
   }
+  .rc-kinetic-stage {
+    inset: 4.5rem 1rem 10rem 1rem;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .rc-scroll-band {
@@ -193,6 +266,23 @@ _SCROLL_CSS = """<style id="refcraft-scroll-styles">
   .rc-scroll-fallback-img {
     display: block;
   }
+  .rc-kinetic-beat {
+    display: none;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+  .rc-kinetic-beat[data-beat-index="0"] {
+    display: block;
+  }
+  .rc-kinetic-eyebrow,
+  .rc-kinetic-headline,
+  .rc-kinetic-subtext {
+    transform: none !important;
+    clip-path: none !important;
+  }
+  .rc-kinetic-divider {
+    transform: scaleX(1) !important;
+  }
   .rc-scroll-progress-bar {
     transform: scaleX(1);
   }
@@ -206,14 +296,30 @@ _SCROLL_JS_TEMPLATE = """<script id="refcraft-scroll-engine">
   const bandEls = Array.from(document.querySelectorAll(".rc-scroll-band"));
   if (!bandEls.length || !BAND_DATA.length) return;
 
+  const clamp01 = (v) => Math.max(0, Math.min(1, v));
+  const smoothstep = (x) => {{
+    const t = clamp01(x);
+    return t * t * (3 - 2 * t);
+  }};
+
   const states = bandEls.map((el, idx) => {{
     const meta = BAND_DATA[idx] || BAND_DATA[0];
     const frames = Array.isArray(meta.frames) ? meta.frames : [];
+    const beatsMeta = Array.isArray(meta.kinetic_beats) ? meta.kinetic_beats : [];
     const canvas = el.querySelector(".rc-scroll-canvas");
     const ctx = canvas ? canvas.getContext("2d") : null;
     const pctEl = el.querySelector(".rc-scroll-pct");
     const barEl = el.querySelector(".rc-scroll-progress-bar");
     const loopBtn = el.querySelector(".rc-auto-loop-btn");
+    const beatEls = Array.from(el.querySelectorAll(".rc-kinetic-beat")).map((beatEl, bIdx) => ({{
+      root: beatEl,
+      eyebrow: beatEl.querySelector(".rc-kinetic-eyebrow"),
+      headline: beatEl.querySelector(".rc-kinetic-headline"),
+      divider: beatEl.querySelector(".rc-kinetic-divider"),
+      subtext: beatEl.querySelector(".rc-kinetic-subtext"),
+      center: clamp01((Number((beatsMeta[bIdx] && beatsMeta[bIdx].at_percent) ?? beatEl.dataset.atPercent) || 50) / 100),
+      style: String((beatsMeta[bIdx] && beatsMeta[bIdx].motion_style) || beatEl.dataset.motionStyle || "slide_up_mask"),
+    }}));
 
     const state = {{
       el,
@@ -222,6 +328,7 @@ _SCROLL_JS_TEMPLATE = """<script id="refcraft-scroll-engine">
       pctEl,
       barEl,
       loopBtn,
+      beatEls,
       frames,
       images: new Array(frames.length),
       loadedCount: 0,
@@ -232,10 +339,74 @@ _SCROLL_JS_TEMPLATE = """<script id="refcraft-scroll-engine">
       lastTick: 0,
     }};
 
+    const renderKineticBeats = (p) => {{
+      if (reducedMotion || !state.beatEls.length) return;
+      const halfWindow = 0.26;
+      const firstCenter = state.beatEls[0].center;
+      const lastCenter = state.beatEls[state.beatEls.length - 1].center;
+
+      for (let i = 0; i < state.beatEls.length; i += 1) {{
+        const b = state.beatEls[i];
+        const rawDelta = p - b.center;
+        let strength = clamp01(1 - Math.abs(rawDelta) / halfWindow);
+        if (i === 0 && p <= firstCenter) {{
+          strength = Math.max(strength, 0.92);
+        }} else if (i === state.beatEls.length - 1 && p >= lastCenter) {{
+          strength = Math.max(strength, 0.78);
+        }}
+        const smooth = smoothstep(strength);
+        const signed = Math.max(-1.2, Math.min(1.2, rawDelta / halfWindow));
+
+        b.root.style.opacity = smooth.toFixed(4);
+        if (b.divider) {{
+          b.divider.style.transform = `scaleX(${{(0.18 + 0.82 * smooth).toFixed(4)}})`;
+        }}
+
+        if (b.style === "horizontal_parallax") {{
+          b.root.style.transform = "translate3d(0, 0, 0)";
+          if (b.eyebrow) b.eyebrow.style.transform = `translate3d(${{(-signed * 54).toFixed(2)}}px, 0, 0)`;
+          if (b.headline) {{
+            b.headline.style.transform = `translate3d(${{(signed * 88).toFixed(2)}}px, 0, 0)`;
+            b.headline.style.clipPath = "none";
+          }}
+          if (b.subtext) b.subtext.style.transform = `translate3d(${{(-signed * 36).toFixed(2)}}px, 0, 0)`;
+        }} else if (b.style === "scale_focus") {{
+          const scale = 0.90 + smooth * 0.12;
+          const shiftY = (1 - smooth) * 16;
+          b.root.style.transform = `translate3d(0, ${{shiftY.toFixed(2)}}px, 0) scale(${{scale.toFixed(4)}})`;
+          if (b.eyebrow) b.eyebrow.style.transform = "translate3d(0, 0, 0)";
+          if (b.headline) {{
+            b.headline.style.transform = "translate3d(0, 0, 0)";
+            b.headline.style.clipPath = "none";
+          }}
+          if (b.subtext) b.subtext.style.transform = "translate3d(0, 0, 0)";
+        }} else if (b.style === "split_reveal") {{
+          const spread = (1 - smooth) * 44 + Math.abs(signed) * 14;
+          b.root.style.transform = "translate3d(0, 0, 0)";
+          if (b.eyebrow) b.eyebrow.style.transform = `translate3d(${{(-spread).toFixed(2)}}px, 0, 0)`;
+          if (b.headline) {{
+            b.headline.style.transform = `translate3d(0, ${{(1 - smooth) * 18}}px, 0)`;
+            b.headline.style.clipPath = "none";
+          }}
+          if (b.subtext) b.subtext.style.transform = `translate3d(${{spread.toFixed(2)}}px, 0, 0)`;
+        }} else {{
+          const shiftY = (1 - smooth) * 32;
+          b.root.style.transform = `translate3d(0, ${{shiftY.toFixed(2)}}px, 0)`;
+          if (b.eyebrow) b.eyebrow.style.transform = `translate3d(0, ${{((1 - smooth) * 12).toFixed(2)}}px, 0)`;
+          if (b.headline) {{
+            b.headline.style.transform = "translate3d(0, 0, 0)";
+            b.headline.style.clipPath = `inset(0 0 ${{Math.round((1 - smooth) * 45)}}% 0)`;
+          }}
+          if (b.subtext) b.subtext.style.transform = `translate3d(0, ${{((1 - smooth) * 18).toFixed(2)}}px, 0)`;
+        }}
+      }}
+    }};
+
     const updateHud = (p) => {{
-      const clamped = Math.max(0, Math.min(1, p));
+      const clamped = clamp01(p);
       if (state.pctEl) state.pctEl.textContent = `${{Math.round(clamped * 100)}}%`;
       if (state.barEl) state.barEl.style.transform = `scaleX(${{clamped.toFixed(4)}})`;
+      renderKineticBeats(clamped);
     }};
 
     const resizeCanvas = () => {{
@@ -408,11 +579,41 @@ _SCROLL_JS_TEMPLATE = """<script id="refcraft-scroll-engine">
 </script>"""
 
 
+def _default_band_beats(label: str, title: str, caption: str) -> list[dict[str, Any]]:
+    """Synthesize clean default kinetic moving-text beats when a band has no explicit beats."""
+    clean_label = label or "01 / SIGNATURE CRAFT"
+    clean_title = title or "Continuous Reveal"
+    clean_cap = caption or "Scroll through the scene or toggle Auto Loop for smooth playback."
+    return [
+        {
+            "at_percent": 12,
+            "eyebrow": clean_label,
+            "headline": clean_title,
+            "subtext": clean_cap,
+            "motion_style": "slide_up_mask",
+        },
+        {
+            "at_percent": 52,
+            "eyebrow": "ARCHITECTURAL PACE",
+            "headline": "Tactile Detail In Motion",
+            "subtext": "Every transition locks directly to your DesignSpec hierarchy.",
+            "motion_style": "horizontal_parallax",
+        },
+        {
+            "at_percent": 84,
+            "eyebrow": "OPTICAL FINISH",
+            "headline": "Precision Scroll Cadence",
+            "subtext": "Scrub manually or engage Auto Loop for uninterrupted inspection.",
+            "motion_style": "scale_focus",
+        },
+    ]
+
+
 def _normalize_scroll_bands(
     scroll_bands: list[dict[str, Any]],
     out_dir: Path | None,
 ) -> list[dict[str, Any]]:
-    """Validate max 4 bands and copy frames into ``out_dir/frames/<band_id>`` if needed."""
+    """Validate max 4 bands, stage frames into ``out_dir/frames/<band_id>``, and normalize kinetic beats."""
     if len(scroll_bands) > 4:
         raise ValueError(f"RefCraft supports at most 4 scroll bands per page, got {len(scroll_bands)}")
 
@@ -420,11 +621,33 @@ def _normalize_scroll_bands(
     resolved_out = out_dir.resolve() if out_dir is not None else None
 
     for idx, raw_band in enumerate(scroll_bands, start=1):
-        band_id = slugify(str(raw_band.get("band_id") or f"band_{idx:02d}"), max_length=32, context="band")
+        band_id = slugify(str(raw_band.get("band_id") or f"band-{idx:02d}"), max_length=32, context="band")
         label = str(raw_band.get("label") or f"{idx:02d} / SIGNATURE MOTION").strip()
         title = str(raw_band.get("title") or f"Sequence {idx:02d}").strip()
         caption = str(raw_band.get("caption") or "").strip()
         frames = [str(f).replace("\\", "/") for f in raw_band.get("frames", []) if str(f).strip()]
+
+        raw_beats = raw_band.get("kinetic_beats") or []
+        beats: list[dict[str, Any]] = []
+        for b_idx, beat in enumerate(raw_beats):
+            if hasattr(beat, "model_dump"):
+                beat_dict = beat.model_dump()
+            elif isinstance(beat, dict):
+                beat_dict = beat
+            else:
+                continue
+            beats.append(
+                {
+                    "at_percent": max(0, min(100, int(beat_dict.get("at_percent", 15 + b_idx * 35)))),
+                    "eyebrow": str(beat_dict.get("eyebrow") or label).strip(),
+                    "headline": str(beat_dict.get("headline") or title).strip(),
+                    "subtext": str(beat_dict.get("subtext") or caption).strip(),
+                    "motion_style": str(beat_dict.get("motion_style") or "slide_up_mask").strip(),
+                }
+            )
+        if not beats:
+            beats = _default_band_beats(label, title, caption)
+        beats.sort(key=lambda item: item["at_percent"])
 
         base_dir_val = raw_band.get("base_dir")
         if resolved_out is not None and base_dir_val and frames:
@@ -451,9 +674,32 @@ def _normalize_scroll_bands(
                 "title": title,
                 "caption": caption,
                 "frames": frames,
+                "kinetic_beats": beats,
             }
         )
     return normalized
+
+
+def _render_kinetic_beats_markup(beats: list[dict[str, Any]]) -> str:
+    """Render semantic DOM overlays driven at 60fps by the GPU scroll-scrubbed engine."""
+    beat_nodes: list[str] = []
+    for b_idx, beat in enumerate(beats):
+        at_pct = int(beat.get("at_percent", 15))
+        style_attr = html_lib.escape(str(beat.get("motion_style") or "slide_up_mask"), quote=True)
+        eyebrow = html_lib.escape(str(beat.get("eyebrow") or ""), quote=False)
+        headline = html_lib.escape(str(beat.get("headline") or ""), quote=False)
+        subtext = html_lib.escape(str(beat.get("subtext") or ""), quote=False)
+        sub_html = f'<p class="rc-kinetic-subtext">{subtext}</p>' if subtext else ""
+        beat_nodes.append(
+            f'      <article class="rc-kinetic-beat" data-beat-index="{b_idx}" '
+            f'data-at-percent="{at_pct}" data-motion-style="{style_attr}">\n'
+            f'        <span class="rc-kinetic-eyebrow">{eyebrow}</span>\n'
+            f'        <h3 class="rc-kinetic-headline">{headline}</h3>\n'
+            '        <div class="rc-kinetic-divider" aria-hidden="true"></div>\n'
+            f"        {sub_html}\n"
+            "      </article>"
+        )
+    return "\n".join(beat_nodes)
 
 
 def _render_scroll_band_markup(band: dict[str, Any], zero_index: int) -> str:
@@ -472,6 +718,7 @@ def _render_scroll_band_markup(band: dict[str, Any], zero_index: int) -> str:
         else ""
     )
     caption_html = f'<p class="rc-scroll-card-caption">{caption}</p>' if caption else ""
+    kinetic_html = _render_kinetic_beats_markup(band.get("kinetic_beats") or [])
 
     return (
         f'<section class="rc-scroll-band" data-band-index="{zero_index}" data-band-id="{band_id}">\n'
@@ -480,11 +727,14 @@ def _render_scroll_band_markup(band: dict[str, Any], zero_index: int) -> str:
         f"    {fallback_img}\n"
         '    <div class="rc-scroll-scrim" aria-hidden="true"></div>\n'
         '    <div class="rc-scroll-topbar">\n'
-        f'      <span class="rc-scroll-pill">{label}</span>\n'
+        f'      <span class="rc-scroll-pill"><span class="rc-accent-dot" aria-hidden="true"></span>{label}</span>\n'
         '      <div class="rc-scroll-controls">\n'
         '        <span class="rc-scroll-status" aria-live="polite">SCROLL TO EXPLORE <span class="rc-scroll-pct">0%</span></span>\n'
         '        <button type="button" class="rc-auto-loop-btn" aria-pressed="false">▶ Auto Loop</button>\n'
         "      </div>\n"
+        "    </div>\n"
+        '    <div class="rc-kinetic-stage">\n'
+        f"{kinetic_html}\n"
         "    </div>\n"
         '    <div class="rc-scroll-card">\n'
         f'      <h3 class="rc-scroll-card-title">{title}</h3>\n'

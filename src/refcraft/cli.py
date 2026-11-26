@@ -21,9 +21,9 @@ from refcraft.cache import (
 )
 from refcraft.capture import capture_references
 from refcraft.mcp_server import run_http, run_stdio
-from refcraft.pipeline import inspect_niche_references, run_build_pipeline
+from refcraft.pipeline import inspect_niche_references, run_build_pipeline, run_motion_plan_pipeline
 from refcraft.schemas import TargetFormat
-from refcraft.scroll_frames import extract_scroll_band
+from refcraft.scroll_frames import MotionBandPlan, MotionPlan, extract_scroll_band
 
 app = typer.Typer(
     name="refcraft",
@@ -100,10 +100,11 @@ def build_command(
         "--scroll-video",
         help="Repeatable video clip (`clip.mp4` or `Label|Title|clip.mp4`, up to 4) for scroll-scrubbed canvas bands (web).",
     ),
-    generate_flow_prompts: bool = typer.Option(
+    plan_motion: bool = typer.Option(
         False,
+        "--plan-motion",
         "--generate-flow-prompts",
-        help="Write flow_prompts.md with tailored Google Flow (Veo) multi-band prompts alongside the build.",
+        help="Plan Google Flow video prompts and 60fps kinetic moving-text beats (writes motion_plan.json & flow_prompts.md).",
     ),
 ) -> None:
     """Research niche references, synthesize a DesignSpec, build output, and self-critique."""
@@ -122,7 +123,7 @@ def build_command(
                 include_adb=include_adb,
                 include_pinterest=include_pinterest,
                 scroll_videos=scroll_video,
-                generate_flow_prompts_enabled=generate_flow_prompts,
+                plan_motion=plan_motion,
             )
         )
     except Exception as exc:
@@ -144,6 +145,8 @@ def build_command(
     summary_table.add_row("DesignSpec JSON", str(report["design_spec_path"]))
     if report.get("sources_path"):
         summary_table.add_row("Sources Log", str(report["sources_path"]))
+    if report.get("motion_plan_path"):
+        summary_table.add_row("Motion Plan", str(report["motion_plan_path"]))
     if report.get("flow_prompts_path"):
         summary_table.add_row("Flow Prompts", str(report["flow_prompts_path"]))
     if report.get("scroll_bands"):
@@ -373,6 +376,63 @@ def pin_ref_command(
     raise typer.Exit(code=2)
 
 
+@app.command("plan-motion")
+def plan_motion_command(
+    niche: str = typer.Option(..., "--niche", "-n", help="Niche or aesthetic domain to research."),
+    prompt: str = typer.Option(..., "--prompt", "-p", help="Project brief guiding the story bands and motion."),
+    bands: int = typer.Option(3, "--bands", min=1, max=4, help="Number of Google Flow scroll bands (1-4)."),
+    out: Path | None = typer.Option(None, "--out", "-o", help="Optional output folder for motion_plan.json."),
+    urls: str | None = typer.Option(None, "--urls", help="Optional comma-separated custom reference URLs."),
+    no_cache: bool = typer.Option(False, "--no-cache", help="Bypass local reference cache."),
+    include_pinterest: bool = typer.Option(
+        True,
+        "--include-pinterest/--no-pinterest",
+        help="Allow autonomous Pinterest visual pin search/capture alongside web references.",
+    ),
+) -> None:
+    """Autonomously plan Google Flow prompts and scroll-synced kinetic moving typography."""
+    custom_urls = _parse_urls(urls)
+    try:
+        result = asyncio.run(
+            run_motion_plan_pipeline(
+                niche=niche,
+                user_prompt=prompt,
+                band_count=bands,
+                custom_urls=custom_urls,
+                use_cache=not no_cache,
+                include_pinterest=include_pinterest,
+                out_dir=out,
+            )
+        )
+    except Exception as exc:
+        console.print(f"[bold red]RefCraft plan-motion failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    motion_plan = result["motion_plan"]
+    table = Table(title="Planned Google Flow & Kinetic Typography Bands", show_header=True, header_style="bold")
+    table.add_column("Band ID")
+    table.add_column("Mode")
+    table.add_column("Label")
+    table.add_column("Title")
+    table.add_column("Beats")
+    table.add_column("Google Flow Prompt")
+
+    for band in motion_plan.get("bands", []):
+        table.add_row(
+            str(band.get("band_id", "")),
+            str(band.get("flow_mode", "")),
+            str(band.get("label", "")),
+            str(band.get("title", "")),
+            str(len(band.get("kinetic_beats", []))),
+            str(band.get("flow_prompt", ""))[:120],
+        )
+
+    console.print(table)
+    console.print(f"Motion Plan: {result['motion_plan_path']}")
+    console.print(f"Flow Prompts: {result['flow_prompts_path']}")
+    console.print(f"DesignSpec: {result['design_spec_path']}")
+
+
 @app.command("slice-video")
 def slice_video_command(
     video: Path = typer.Option(..., "--video", "-v", help="Source video clip (.mp4/.mov/.webm) to slice."),
@@ -382,13 +442,18 @@ def slice_video_command(
         "-o",
         help="Destination folder where frames/<band_id>/ and manifest.json will be written.",
     ),
-    band_id: str = typer.Option("band_01", "--band-id", help="Slug identifier under frames/ for this band."),
-    label: str = typer.Option("01 / SIGNATURE MOTION", "--label", help="Eyebrow pill label for the stage header."),
+    band_id: str = typer.Option("band-01", "--band-id", help="Slug identifier under frames/ for this band."),
+    label: str = typer.Option("01 / SIGNATURE CRAFT", "--label", help="Eyebrow pill label for the stage header."),
     title: str = typer.Option("", "--title", help="Headline for the bottom-left progress card (defaults to filename)."),
     caption: str = typer.Option(
         "Scroll through the sequence or toggle Auto Loop for continuous motion.",
         "--caption",
         help="Short caption displayed inside the progress card.",
+    ),
+    plan_json: Path | None = typer.Option(
+        None,
+        "--plan-json",
+        help="Optional motion_plan.json path to inherit matching band metadata and kinetic_beats.",
     ),
     fps: int = typer.Option(16, "--fps", min=1, max=60, help="Frame rate sampled via FFmpeg."),
     max_frames: int = typer.Option(96, "--max-frames", min=1, max=300, help="Maximum WebP frames per band."),
@@ -396,13 +461,25 @@ def slice_video_command(
 ) -> None:
     """Slice a Google Flow or MP4 clip into progressive WebP scroll frames and manifest.json."""
     resolved_title = title.strip() or video.stem.replace("_", " ").replace("-", " ").strip().title() or "Sequence 01"
+    band_plan = MotionBandPlan(
+        band_id=band_id,
+        label=label,
+        title=resolved_title,
+        caption=caption,
+        flow_mode="cinematic_broll",
+        flow_prompt=resolved_title,
+        kinetic_beats=[],
+    )
+    if plan_json is not None and plan_json.is_file():
+        loaded_plan = MotionPlan.model_validate_json(plan_json.read_text(encoding="utf-8"))
+        matched = next((b for b in loaded_plan.bands if b.band_id == band_id), None)
+        if matched is not None:
+            band_plan = matched
+
     try:
         manifest = extract_scroll_band(
             video_path=video,
-            band_id=band_id,
-            label=label,
-            title=resolved_title,
-            caption=caption,
+            band=band_plan,
             out_dir=out,
             fps=fps,
             max_frames=max_frames,

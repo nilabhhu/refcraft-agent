@@ -448,7 +448,7 @@ async def _capture_pinterest_pin(
             colors_hex=colors_hex,
             border_radii=[],
             spacing_notes=[f"image resolution: {width}x{height}px"],
-            layout_summary="Pinterest visual moodboard reference",
+            layout_summary="Autonomous Pinterest visual moodboard reference",
         )
     except Exception as exc:
         logger.warning("Pinterest capture failed for %s: %s", url, exc)

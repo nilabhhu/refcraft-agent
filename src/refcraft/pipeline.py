@@ -19,7 +19,13 @@ from refcraft.config import PROJECT_ROOT, settings
 from refcraft.critic import critique_output, render_artifact_to_pngs
 from refcraft.quality_gate import run_deterministic_quality_gate
 from refcraft.schemas import CritiqueResult, DesignSpec, ExtractedStyles, TargetFormat
-from refcraft.scroll_frames import extract_scroll_band, generate_flow_prompts, parse_scroll_video_spec
+from refcraft.scroll_frames import (
+    MotionBandPlan,
+    MotionPlan,
+    extract_scroll_band,
+    parse_scroll_video_spec,
+    plan_motion_bands,
+)
 from refcraft.search import find_niche_references
 from refcraft.synthesizer import synthesize_design_spec
 
@@ -174,6 +180,58 @@ async def inspect_niche_references(
     return refs, spec
 
 
+async def run_motion_plan_pipeline(
+    niche: str,
+    user_prompt: str,
+    band_count: int = 3,
+    custom_urls: list[str] | None = None,
+    use_cache: bool = True,
+    include_pinterest: bool = True,
+    out_dir: Path | None = None,
+    client: genai.Client | None = None,
+) -> dict[str, Any]:
+    """Autonomously discover references, synthesize DesignSpec, and plan Google Flow + kinetic bands."""
+    if not user_prompt.strip():
+        raise ValueError("user_prompt must be a non-empty string.")
+    if not 1 <= band_count <= 4:
+        raise ValueError(f"band_count must be between 1 and 4, got {band_count}")
+
+    run_dir = out_dir if out_dir is not None else _default_run_dir("web", niche)
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    refs, spec = await inspect_niche_references(
+        target_format="web",
+        niche=niche,
+        user_prompt=user_prompt,
+        custom_urls=custom_urls,
+        use_cache=use_cache,
+        include_adb=False,
+        include_pinterest=include_pinterest,
+        out_dir=run_dir,
+        client=client,
+    )
+
+    motion_plan = await asyncio.to_thread(
+        plan_motion_bands,
+        user_prompt,
+        spec,
+        run_dir,
+        band_count=band_count,
+        client=client,
+    )
+
+    return {
+        "niche": niche,
+        "target_format": "web",
+        "out_dir": _format_output_path(run_dir),
+        "design_spec_path": _format_output_path(run_dir / "design_spec.json"),
+        "motion_plan_path": _format_output_path(run_dir / "motion_plan.json"),
+        "flow_prompts_path": _format_output_path(run_dir / "flow_prompts.md"),
+        "reference_urls": [ref.url for ref in refs] or list(spec.reference_urls),
+        "motion_plan": motion_plan.model_dump(),
+    }
+
+
 async def run_build_pipeline(
     target_format: TargetFormat,
     niche: str,
@@ -184,6 +242,7 @@ async def run_build_pipeline(
     include_adb: bool = False,
     include_pinterest: bool = True,
     scroll_videos: list[str] | None = None,
+    plan_motion: bool = False,
     generate_flow_prompts_enabled: bool = False,
     out_dir: Path | None = None,
     client: genai.Client | None = None,
@@ -213,14 +272,21 @@ async def run_build_pipeline(
         client=client,
     )
 
+    motion_plan: MotionPlan | None = None
+    motion_plan_path: Path | None = None
     flow_prompts_path: Path | None = None
-    if generate_flow_prompts_enabled:
-        flow_prompts_path = await asyncio.to_thread(
-            generate_flow_prompts,
+    if plan_motion or generate_flow_prompts_enabled:
+        planned_count = min(4, max(1, len(scroll_videos))) if scroll_videos else 3
+        motion_plan = await asyncio.to_thread(
+            plan_motion_bands,
             user_prompt,
             spec,
             run_dir,
+            band_count=planned_count,
+            client=client,
         )
+        motion_plan_path = run_dir / "motion_plan.json"
+        flow_prompts_path = run_dir / "flow_prompts.md"
 
     scroll_bands: list[dict[str, Any]] = []
     if target_format == "web" and scroll_videos:
@@ -236,13 +302,22 @@ async def run_build_pipeline(
                     manifest_data["base_dir"] = str(media_path.parent.parent.parent)
                 scroll_bands.append(manifest_data)
             else:
+                if motion_plan is not None and idx - 1 < len(motion_plan.bands):
+                    band_obj = motion_plan.bands[idx - 1]
+                else:
+                    band_obj = MotionBandPlan(
+                        band_id=band_id,
+                        label=label,
+                        title=title,
+                        caption=caption,
+                        flow_mode="cinematic_broll",
+                        flow_prompt=f"{spec.niche} scroll storytelling sequence",
+                        kinetic_beats=[],
+                    )
                 manifest = await asyncio.to_thread(
                     extract_scroll_band,
                     media_path,
-                    band_id,
-                    label,
-                    title,
-                    caption,
+                    band_obj,
                     run_dir,
                 )
                 scroll_bands.append(manifest)
@@ -366,6 +441,8 @@ async def run_build_pipeline(
         "clone_flags": list(last_good_critique.clone_flags),
         "passed": last_good_critique.passed,
     }
+    if motion_plan_path is not None:
+        report["motion_plan_path"] = _format_output_path(motion_plan_path)
     if flow_prompts_path is not None:
         report["flow_prompts_path"] = _format_output_path(flow_prompts_path)
     if scroll_bands:
@@ -389,4 +466,5 @@ async def run_build_pipeline(
 __all__ = [
     "inspect_niche_references",
     "run_build_pipeline",
+    "run_motion_plan_pipeline",
 ]

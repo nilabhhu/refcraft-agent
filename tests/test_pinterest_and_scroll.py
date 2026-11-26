@@ -74,6 +74,7 @@ def test_pinterest_url_matching_and_search_toggle(monkeypatch: pytest.MonkeyPatc
     fake_results = [
         {"url": "https://www.pinterest.com/pin/555111222/", "title": "Warm acoustic wood studio pin"},
         {"url": "https://godly.website/website/acoustic-studio", "title": "Editorial Acoustic Studio"},
+        {"url": "https://land-book.com/websites/studio-two", "title": "Studio Two"},
     ]
     monkeypatch.setattr("refcraft.search._search_ddgs", lambda query, max_results: fake_results)
     cfg = Settings(TAVILY_API_KEY="", SERPER_API_KEY="")
@@ -81,12 +82,13 @@ def test_pinterest_url_matching_and_search_toggle(monkeypatch: pytest.MonkeyPatc
     with_pin = find_niche_references(
         "acoustic studio",
         "web",
-        count=2,
+        count=3,
         include_pinterest=True,
         active_settings=cfg,
     )
     assert [r["url"] for r in with_pin] == [
         "https://godly.website/website/acoustic-studio",
+        "https://land-book.com/websites/studio-two",
         "https://www.pinterest.com/pin/555111222/",
     ]
 
@@ -97,7 +99,10 @@ def test_pinterest_url_matching_and_search_toggle(monkeypatch: pytest.MonkeyPatc
         include_pinterest=False,
         active_settings=cfg,
     )
-    assert [r["url"] for r in without_pin] == ["https://godly.website/website/acoustic-studio"]
+    assert [r["url"] for r in without_pin] == [
+        "https://godly.website/website/acoustic-studio",
+        "https://land-book.com/websites/studio-two",
+    ]
 
     custom = find_niche_references(
         "acoustic studio",
@@ -159,7 +164,7 @@ def test_capture_pinterest_pin_extracts_highest_res_and_blocks_ssrf(tmp_path: Pa
     extracted, ssrf_blocked = asyncio.run(_run())
     assert extracted is not None
     assert extracted.title == "Limestone & Cedar Studio"
-    assert extracted.layout_summary == "Pinterest visual moodboard reference"
+    assert extracted.layout_summary == "Autonomous Pinterest visual moodboard reference"
     assert "https://i.pinimg.com/originals/aa/bb/cc/aabbcc_orig.png" in requested_urls
     assert extracted.colors_hex, "Expected sampled hex palette from Pinterest PNG"
     assert (tmp_path / extracted.screenshot_paths[0]).is_file()
@@ -189,7 +194,7 @@ def test_generate_flow_prompts_and_parse_spec(tmp_path: Path) -> None:
         "02 / DETAIL|Joinery Reveal|Close inspection of mortised cedar slats|clips/band_02.mp4",
         2,
     )
-    assert band_id == "band_02"
+    assert band_id == "band-02"
     assert label == "02 / DETAIL"
     assert title == "Joinery Reveal"
     assert "cedar slats" in caption

@@ -189,11 +189,23 @@ def test_search_custom_urls_and_filtering(monkeypatch: pytest.MonkeyPatch) -> No
         ]
 
     monkeypatch.setattr(search_mod, "_search_ddgs", fake_ddgs)
-    filtered = search_mod.find_niche_references("fintech dashboard", "web", count=3)
-    assert [row["url"] for row in filtered] == [
+    filtered_editorial_only = search_mod.find_niche_references(
+        "fintech dashboard",
+        "web",
+        count=3,
+        include_pinterest=False,
+    )
+    assert [row["url"] for row in filtered_editorial_only] == [
         "https://godly.website/website/mercury-app",
         "https://land-book.com/websites/100-linear",
         "https://lapa.ninja/post/stripe-radar/",
+    ]
+
+    filtered_mixed = search_mod.find_niche_references("fintech dashboard", "web", count=3, include_pinterest=True)
+    assert [row["url"] for row in filtered_mixed] == [
+        "https://godly.website/website/mercury-app",
+        "https://land-book.com/websites/100-linear",
+        "https://www.pinterest.com/pin/12345/",
     ]
 
 
@@ -202,6 +214,8 @@ def test_search_provider_priority_order(monkeypatch: pytest.MonkeyPatch) -> None
 
     def fake_tavily(query: str, api_key: str, max_results: int, include_domains=None):
         calls.append("tavily")
+        if include_domains == ["pinterest.com"] or "site:pinterest.com/pin" in query:
+            return [{"url": "https://www.pinterest.com/pin/777888999/", "title": "SaaS Pin"}]
         return [
             {"url": "https://godly.website/website/a", "title": "A"},
             {"url": "https://awwwards.com/sites/b", "title": "B"},
@@ -222,9 +236,14 @@ def test_search_provider_priority_order(monkeypatch: pytest.MonkeyPatch) -> None
 
     monkeypatch.setattr(search_mod.settings, "TAVILY_API_KEY", "tavily-test")
     monkeypatch.setattr(search_mod.settings, "SERPER_API_KEY", "serper-test")
-    res_tavily = search_mod.find_niche_references("saas", "web", count=3)
-    assert len(res_tavily) == 3
+    res_no_pin = search_mod.find_niche_references("saas", "web", count=3, include_pinterest=False)
+    assert len(res_no_pin) == 3
     assert calls == ["tavily"]
+
+    calls.clear()
+    res_tavily = search_mod.find_niche_references("saas", "web", count=3, include_pinterest=True)
+    assert len(res_tavily) == 3
+    assert all(provider == "tavily" for provider in calls)
 
     calls.clear()
     monkeypatch.setattr(search_mod.settings, "TAVILY_API_KEY", "")

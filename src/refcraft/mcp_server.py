@@ -13,10 +13,16 @@ try:
 except ImportError:
     from mcp.server.mcpserver import MCPServer as FastMCP
 
+from refcraft.cache import slugify
 from refcraft.config import PROJECT_ROOT, settings
-from refcraft.pipeline import _format_output_path, inspect_niche_references, run_build_pipeline
+from refcraft.pipeline import (
+    _format_output_path,
+    inspect_niche_references,
+    run_build_pipeline,
+    run_motion_plan_pipeline,
+)
 from refcraft.schemas import TargetFormat
-from refcraft.scroll_frames import extract_scroll_band, parse_scroll_video_spec
+from refcraft.scroll_frames import MotionBandPlan, MotionPlan, extract_scroll_band, parse_scroll_video_spec
 from refcraft.search import is_public_http_url
 
 _VALID_FORMATS = ("web", "pdf", "ppt", "apk")
@@ -136,6 +142,40 @@ async def refcraft_inspect_refs(
 
 
 @mcp.tool()
+async def refcraft_plan_motion_bands(
+    niche: str,
+    prompt: str,
+    band_count: int = 3,
+    out_dir: str = "",
+    urls: list[str] | None = None,
+    use_cache: bool = True,
+    include_pinterest: bool = True,
+) -> dict[str, Any]:
+    """Autonomously discover niche references, synthesize DesignSpec, and plan Google Flow + kinetic text bands.
+
+    Args:
+        niche: Domain or aesthetic niche (e.g. 'architectural acoustic studio').
+        prompt: Product/narrative brief guiding the motion bands and kinetic typography.
+        band_count: Number of scroll-scrubbed bands to plan (1-4, default 3).
+        out_dir: Optional relative/in-repo folder to save design_spec.json, motion_plan.json, and flow_prompts.md.
+        urls: Optional override reference URLs or Pinterest pins (leave empty for autonomous discovery).
+        use_cache: Reuse cached captured references when available.
+        include_pinterest: Include autonomous Pinterest visual moodboard pin discovery.
+    """
+    safe_urls = _validate_mcp_urls(urls)
+    resolved_out = _resolve_and_check_mcp_path(out_dir) if out_dir.strip() else None
+    return await run_motion_plan_pipeline(
+        niche=niche,
+        user_prompt=prompt,
+        band_count=band_count,
+        custom_urls=safe_urls,
+        use_cache=use_cache,
+        include_pinterest=include_pinterest,
+        out_dir=resolved_out,
+    )
+
+
+@mcp.tool()
 async def refcraft_build(
     target_format: str,
     niche: str,
@@ -145,6 +185,7 @@ async def refcraft_build(
     use_cache: bool = True,
     include_pinterest: bool = True,
     scroll_videos: list[str] | None = None,
+    plan_motion: bool = False,
     generate_flow_prompts: bool = False,
 ) -> dict[str, Any]:
     """Run the full RefCraft reference-to-critique build pipeline for Web, PDF, PPTX, or APK UI.
@@ -157,8 +198,9 @@ async def refcraft_build(
         max_rounds: Maximum build + visual self-critique refinement rounds (default 2).
         use_cache: Reuse cached niche references when available.
         include_pinterest: Allow Pinterest visual pin search/capture alongside editorial references.
-        scroll_videos: Optional list (1-4) of video clips (`clip.mp4` or `Label|Title|clip.mp4`) for web scroll bands.
-        generate_flow_prompts: Write flow_prompts.md with tailored Google Flow (Veo) multi-band video prompts.
+        scroll_videos: Optional list (1-4) of video clips (`clip.mp4`, `Label|Title|clip.mp4`, or `manifest.json`) for web scroll bands.
+        plan_motion: Plan Google Flow video prompts + kinetic typography beats alongside the build.
+        generate_flow_prompts: Deprecated alias for plan_motion.
     """
     fmt = _validate_format(target_format)
     safe_urls = _validate_mcp_urls(urls)
@@ -173,18 +215,19 @@ async def refcraft_build(
         include_adb=False,
         include_pinterest=include_pinterest,
         scroll_videos=safe_videos,
-        generate_flow_prompts_enabled=generate_flow_prompts,
+        plan_motion=plan_motion or generate_flow_prompts,
     )
 
 
 @mcp.tool()
 async def refcraft_prepare_scroll_frames(
     video_path: str,
-    band_id: str = "band_01",
-    label: str = "01 / SIGNATURE MOTION",
+    band_id: str = "band-01",
+    label: str = "01 / SIGNATURE CRAFT",
     title: str = "",
     caption: str = "Scroll through the sequence or toggle Auto Loop for continuous motion.",
     out_dir: str = "outputs/scroll_pack",
+    motion_plan_path: str | None = None,
     fps: int = 16,
     max_frames: int = 96,
     max_width: int = 1280,
@@ -198,6 +241,7 @@ async def refcraft_prepare_scroll_frames(
         title: Headline for the bottom-left progress card.
         caption: Short caption inside the bottom-left progress card.
         out_dir: Output root directory inside project root (default outputs/scroll_pack).
+        motion_plan_path: Optional in-repo path to motion_plan.json to attach planned kinetic_beats for band_id.
         fps: Frame extraction rate (default 16).
         max_frames: Maximum WebP frames per band (default 96).
         max_width: Maximum frame pixel width (default 1280).
@@ -205,13 +249,36 @@ async def refcraft_prepare_scroll_frames(
     resolved_video = _resolve_and_check_mcp_path(video_path)
     resolved_out = _resolve_and_check_mcp_path(out_dir)
     resolved_title = title.strip() or resolved_video.stem.replace("_", " ").replace("-", " ").strip().title()
+
+    band_plan = MotionBandPlan(
+        band_id=band_id,
+        label=label,
+        title=resolved_title,
+        caption=caption,
+        flow_mode="cinematic_broll",
+        flow_prompt=resolved_title,
+        kinetic_beats=[],
+    )
+    if motion_plan_path and motion_plan_path.strip():
+        resolved_plan = _resolve_and_check_mcp_path(motion_plan_path)
+        if resolved_plan.is_file():
+            loaded_plan = MotionPlan.model_validate_json(resolved_plan.read_text(encoding="utf-8"))
+            target_slug = slugify(band_id, max_length=32, context="band")
+            matched = next(
+                (
+                    b
+                    for b in loaded_plan.bands
+                    if b.band_id == band_id or slugify(b.band_id, max_length=32, context="band") == target_slug
+                ),
+                None,
+            )
+            if matched is not None:
+                band_plan = matched
+
     manifest = await asyncio.to_thread(
         extract_scroll_band,
         resolved_video,
-        band_id,
-        label,
-        resolved_title,
-        caption,
+        band_plan,
         resolved_out,
         fps=fps,
         max_frames=max_frames,
@@ -282,6 +349,7 @@ def run_http(host: str = "127.0.0.1", port: int = 8765) -> None:
 __all__ = [
     "mcp",
     "refcraft_inspect_refs",
+    "refcraft_plan_motion_bands",
     "refcraft_build",
     "refcraft_prepare_scroll_frames",
     "run_stdio",
