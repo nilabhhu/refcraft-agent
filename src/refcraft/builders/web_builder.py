@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import html as html_lib
+import json
+import re
+import shutil
 from pathlib import Path
+from typing import Any
 
 from google import genai
 from google.genai import types
@@ -17,7 +22,543 @@ from refcraft.builders.base import (
     resolve_gemini_model,
     strip_code_fences,
 )
+from refcraft.cache import slugify
 from refcraft.schemas import CritiqueResult, DesignSpec
+
+_SCROLL_MARKER_TEMPLATE = "<!-- REFCRAFT_SCROLL_BAND_{index} -->"
+
+_SCROLL_CSS = """<style id="refcraft-scroll-styles">
+.rc-scroll-band {
+  position: relative;
+  min-height: 260vh;
+  max-width: 1360px;
+  margin: clamp(2rem, 5vw, 4.5rem) auto;
+  padding: 0 clamp(1rem, 3vw, 2rem);
+}
+.rc-scroll-stage {
+  position: sticky;
+  top: 5rem;
+  height: calc(100vh - 6.5rem);
+  min-height: 420px;
+  border-radius: 24px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  box-shadow: var(--shadow-card, 0 20px 50px rgba(0, 0, 0, 0.14));
+  isolation: isolate;
+}
+.rc-scroll-canvas,
+.rc-scroll-fallback-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.rc-scroll-fallback-img {
+  display: none;
+  object-fit: cover;
+}
+.rc-scroll-scrim {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--bg) 28%, transparent) 0%,
+    transparent 34%,
+    transparent 56%,
+    color-mix(in srgb, var(--bg) 78%, transparent) 100%
+  );
+  z-index: 1;
+}
+.rc-scroll-topbar {
+  position: absolute;
+  top: clamp(0.875rem, 2vw, 1.5rem);
+  left: clamp(0.875rem, 2vw, 1.5rem);
+  right: clamp(0.875rem, 2vw, 1.5rem);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  z-index: 2;
+}
+.rc-scroll-pill,
+.rc-scroll-status,
+.rc-auto-loop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.45rem 0.9rem;
+  border-radius: 9999px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  line-height: 1.2;
+}
+.rc-scroll-controls {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.rc-auto-loop-btn {
+  cursor: pointer;
+  transition: border-color 160ms ease, background-color 160ms ease, transform 160ms ease;
+}
+.rc-auto-loop-btn:hover {
+  border-color: var(--accent);
+}
+.rc-auto-loop-btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+.rc-scroll-card {
+  position: absolute;
+  left: clamp(0.875rem, 2vw, 1.5rem);
+  bottom: clamp(0.875rem, 2vw, 1.5rem);
+  width: min(28rem, calc(100% - 2 * clamp(0.875rem, 2vw, 1.5rem)));
+  padding: clamp(1rem, 2vw, 1.4rem);
+  border-radius: var(--radius-card, 16px);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 90%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  color: var(--ink);
+  z-index: 2;
+}
+.rc-scroll-card-title {
+  margin: 0 0 0.35rem 0;
+  font-family: var(--font-display);
+  font-size: clamp(1.1rem, 2vw, 1.5rem);
+  line-height: 1.2;
+  color: var(--ink);
+}
+.rc-scroll-card-caption {
+  margin: 0 0 0.9rem 0;
+  font-family: var(--font-body);
+  font-size: 0.92rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.rc-scroll-progress-track {
+  width: 100%;
+  height: 3px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--border) 85%, transparent);
+  overflow: hidden;
+}
+.rc-scroll-progress-bar {
+  width: 100%;
+  height: 100%;
+  border-radius: 9999px;
+  background: var(--accent);
+  transform-origin: left center;
+  transform: scaleX(0);
+  will-change: transform;
+}
+@media (max-width: 640px) {
+  .rc-scroll-band {
+    min-height: 210vh;
+  }
+  .rc-scroll-stage {
+    top: 3.5rem;
+    height: calc(100vh - 5rem);
+    min-height: 380px;
+    border-radius: 18px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rc-scroll-band {
+    min-height: auto;
+  }
+  .rc-scroll-stage {
+    position: relative;
+    top: 0;
+    height: clamp(360px, 62vh, 640px);
+  }
+  .rc-scroll-canvas,
+  .rc-auto-loop-btn {
+    display: none;
+  }
+  .rc-scroll-fallback-img {
+    display: block;
+  }
+  .rc-scroll-progress-bar {
+    transform: scaleX(1);
+  }
+}
+</style>"""
+
+_SCROLL_JS_TEMPLATE = """<script id="refcraft-scroll-engine">
+(() => {{
+  const BAND_DATA = {band_json};
+  const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const bandEls = Array.from(document.querySelectorAll(".rc-scroll-band"));
+  if (!bandEls.length || !BAND_DATA.length) return;
+
+  const states = bandEls.map((el, idx) => {{
+    const meta = BAND_DATA[idx] || BAND_DATA[0];
+    const frames = Array.isArray(meta.frames) ? meta.frames : [];
+    const canvas = el.querySelector(".rc-scroll-canvas");
+    const ctx = canvas ? canvas.getContext("2d") : null;
+    const pctEl = el.querySelector(".rc-scroll-pct");
+    const barEl = el.querySelector(".rc-scroll-progress-bar");
+    const loopBtn = el.querySelector(".rc-auto-loop-btn");
+
+    const state = {{
+      el,
+      canvas,
+      ctx,
+      pctEl,
+      barEl,
+      loopBtn,
+      frames,
+      images: new Array(frames.length),
+      loadedCount: 0,
+      lastDrawn: -1,
+      progress: 0,
+      autoLoop: false,
+      loopPhase: 0,
+      lastTick: 0,
+    }};
+
+    const updateHud = (p) => {{
+      const clamped = Math.max(0, Math.min(1, p));
+      if (state.pctEl) state.pctEl.textContent = `${{Math.round(clamped * 100)}}%`;
+      if (state.barEl) state.barEl.style.transform = `scaleX(${{clamped.toFixed(4)}})`;
+    }};
+
+    const resizeCanvas = () => {{
+      if (!state.canvas) return;
+      const rect = state.canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const targetW = Math.max(1, Math.round(rect.width * dpr));
+      const targetH = Math.max(1, Math.round(rect.height * dpr));
+      if (state.canvas.width !== targetW || state.canvas.height !== targetH) {{
+        state.canvas.width = targetW;
+        state.canvas.height = targetH;
+        state.lastDrawn = -1;
+      }}
+    }};
+
+    const pickBestLoadedIndex = (targetIdx) => {{
+      const img = state.images[targetIdx];
+      if (img && img.complete && img.naturalWidth > 0) return targetIdx;
+      for (let offset = 1; offset < state.frames.length; offset += 1) {{
+        const lo = targetIdx - offset;
+        if (lo >= 0 && state.images[lo] && state.images[lo].complete && state.images[lo].naturalWidth > 0) return lo;
+        const hi = targetIdx + offset;
+        if (hi < state.images.length && state.images[hi] && state.images[hi].complete && state.images[hi].naturalWidth > 0) return hi;
+      }}
+      return -1;
+    }};
+
+    const drawFrameAtProgress = (p) => {{
+      updateHud(p);
+      if (reducedMotion || !state.ctx || !state.canvas || !state.frames.length) return;
+      resizeCanvas();
+      const targetIdx = Math.min(
+        state.frames.length - 1,
+        Math.max(0, Math.round(Math.max(0, Math.min(1, p)) * (state.frames.length - 1)))
+      );
+      const bestIdx = pickBestLoadedIndex(targetIdx);
+      if (bestIdx < 0 || (bestIdx === state.lastDrawn && state.lastDrawn !== -1)) return;
+      const img = state.images[bestIdx];
+      if (!img) return;
+      const cw = state.canvas.width;
+      const ch = state.canvas.height;
+      const iw = img.naturalWidth || img.width;
+      const ih = img.naturalHeight || img.height;
+      if (!cw || !ch || !iw || !ih) return;
+      const scale = Math.max(cw / iw, ch / ih);
+      const dw = iw * scale;
+      const dh = ih * scale;
+      const dx = (cw - dw) * 0.5;
+      const dy = (ch - dh) * 0.5;
+      state.ctx.clearRect(0, 0, cw, ch);
+      state.ctx.drawImage(img, dx, dy, dw, dh);
+      state.lastDrawn = bestIdx;
+    }};
+
+    const loadFrame = (frameIdx) => {{
+      return new Promise((resolve) => {{
+        if (frameIdx < 0 || frameIdx >= state.frames.length || state.images[frameIdx]) {{
+          resolve();
+          return;
+        }}
+        const img = new Image();
+        img.decoding = "async";
+        img.onload = () => {{
+          state.images[frameIdx] = img;
+          state.loadedCount += 1;
+          if (frameIdx === 0 || Math.abs(frameIdx - Math.round(state.progress * (state.frames.length - 1))) <= 1) {{
+            drawFrameAtProgress(state.autoLoop ? state.loopPhase : state.progress);
+          }}
+          resolve();
+        }};
+        img.onerror = () => resolve();
+        img.src = state.frames[frameIdx];
+      }});
+    }};
+
+    const preloadProgressively = async () => {{
+      if (!state.frames.length) return;
+      await loadFrame(0);
+      if (reducedMotion) return;
+      let cursor = 1;
+      const concurrency = 4;
+      const pump = async () => {{
+        while (cursor < state.frames.length) {{
+          const next = cursor;
+          cursor += 1;
+          await loadFrame(next);
+        }}
+      }};
+      await Promise.all(Array.from({{ length: Math.min(concurrency, Math.max(1, state.frames.length - 1)) }}, pump));
+    }};
+
+    const computeScrollProgress = () => {{
+      const rect = state.el.getBoundingClientRect();
+      const total = Math.max(1, state.el.offsetHeight - window.innerHeight);
+      return Math.max(0, Math.min(1, -rect.top / total));
+    }};
+
+    const setAutoLoop = (enabled) => {{
+      state.autoLoop = enabled;
+      if (state.loopBtn) {{
+        state.loopBtn.setAttribute("aria-pressed", enabled ? "true" : "false");
+        state.loopBtn.textContent = enabled ? "❚❚ Pause Loop" : "▶ Auto Loop";
+      }}
+      if (enabled) {{
+        state.loopPhase = state.progress;
+        state.lastTick = performance.now();
+        requestAnimationFrame(tickAutoLoop);
+      }}
+    }};
+
+    const tickAutoLoop = (now) => {{
+      if (!state.autoLoop || reducedMotion) return;
+      const dt = Math.min(0.1, Math.max(0, (now - state.lastTick) / 1000));
+      state.lastTick = now;
+      state.loopPhase = (state.loopPhase + dt / 6.0) % 1.0;
+      drawFrameAtProgress(state.loopPhase);
+      requestAnimationFrame(tickAutoLoop);
+    }};
+
+    if (state.loopBtn) {{
+      state.loopBtn.addEventListener("click", () => setAutoLoop(!state.autoLoop));
+    }}
+
+    state.drawFrameAtProgress = drawFrameAtProgress;
+    state.computeScrollProgress = computeScrollProgress;
+    state.setAutoLoop = setAutoLoop;
+    preloadProgressively();
+    drawFrameAtProgress(0);
+    return state;
+  }});
+
+  let lastScrollY = window.scrollY || window.pageYOffset || 0;
+  let rafScheduled = false;
+
+  const syncAllBands = () => {{
+    rafScheduled = false;
+    for (const st of states) {{
+      const p = st.computeScrollProgress();
+      st.progress = p;
+      if (!st.autoLoop) {{
+        st.drawFrameAtProgress(p);
+      }}
+    }}
+  }};
+
+  window.addEventListener("scroll", () => {{
+    const currentY = window.scrollY || window.pageYOffset || 0;
+    if (Math.abs(currentY - lastScrollY) > 2) {{
+      lastScrollY = currentY;
+      for (const st of states) {{
+        if (st.autoLoop) st.setAutoLoop(false);
+      }}
+    }}
+    if (!rafScheduled) {{
+      rafScheduled = true;
+      requestAnimationFrame(syncAllBands);
+    }}
+  }}, {{ passive: true }});
+
+  window.addEventListener("resize", () => {{
+    for (const st of states) {{
+      st.lastDrawn = -1;
+      st.drawFrameAtProgress(st.autoLoop ? st.loopPhase : st.progress);
+    }}
+  }}, {{ passive: true }});
+
+  syncAllBands();
+}})();
+</script>"""
+
+
+def _normalize_scroll_bands(
+    scroll_bands: list[dict[str, Any]],
+    out_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Validate max 4 bands and copy frames into ``out_dir/frames/<band_id>`` if needed."""
+    if len(scroll_bands) > 4:
+        raise ValueError(f"RefCraft supports at most 4 scroll bands per page, got {len(scroll_bands)}")
+
+    normalized: list[dict[str, Any]] = []
+    resolved_out = out_dir.resolve() if out_dir is not None else None
+
+    for idx, raw_band in enumerate(scroll_bands, start=1):
+        band_id = slugify(str(raw_band.get("band_id") or f"band_{idx:02d}"), max_length=32, context="band")
+        label = str(raw_band.get("label") or f"{idx:02d} / SIGNATURE MOTION").strip()
+        title = str(raw_band.get("title") or f"Sequence {idx:02d}").strip()
+        caption = str(raw_band.get("caption") or "").strip()
+        frames = [str(f).replace("\\", "/") for f in raw_band.get("frames", []) if str(f).strip()]
+
+        base_dir_val = raw_band.get("base_dir")
+        if resolved_out is not None and base_dir_val and frames:
+            src_base = Path(str(base_dir_val)).resolve()
+            if src_base != resolved_out:
+                target_frames_dir = out_dir / "frames" / band_id  # type: ignore[operator]
+                copied_frames: list[str] = []
+                for rel_frame in frames:
+                    src_file = src_base / rel_frame
+                    if not src_file.is_file():
+                        copied_frames.append(rel_frame)
+                        continue
+                    target_frames_dir.mkdir(parents=True, exist_ok=True)
+                    dest_file = target_frames_dir / src_file.name
+                    if not dest_file.exists():
+                        shutil.copy2(src_file, dest_file)
+                    copied_frames.append(f"frames/{band_id}/{dest_file.name}")
+                frames = copied_frames
+
+        normalized.append(
+            {
+                "band_id": band_id,
+                "label": label,
+                "title": title,
+                "caption": caption,
+                "frames": frames,
+            }
+        )
+    return normalized
+
+
+def _render_scroll_band_markup(band: dict[str, Any], zero_index: int) -> str:
+    """Build semantic HTML markup for one sticky scroll-scrubbed canvas band."""
+    band_id = html_lib.escape(str(band["band_id"]), quote=True)
+    label = html_lib.escape(str(band["label"]), quote=False)
+    title = html_lib.escape(str(band["title"]), quote=False)
+    caption = html_lib.escape(str(band["caption"]), quote=False)
+    aria_title = html_lib.escape(str(band["title"]), quote=True)
+    frames = band.get("frames") or []
+    first_frame_attr = html_lib.escape(str(frames[0]), quote=True) if frames else ""
+
+    fallback_img = (
+        f'<img class="rc-scroll-fallback-img" src="{first_frame_attr}" alt="{aria_title}" loading="eager">'
+        if first_frame_attr
+        else ""
+    )
+    caption_html = f'<p class="rc-scroll-card-caption">{caption}</p>' if caption else ""
+
+    return (
+        f'<section class="rc-scroll-band" data-band-index="{zero_index}" data-band-id="{band_id}">\n'
+        '  <div class="rc-scroll-stage">\n'
+        f'    <canvas class="rc-scroll-canvas" aria-label="{aria_title} interactive frame sequence"></canvas>\n'
+        f"    {fallback_img}\n"
+        '    <div class="rc-scroll-scrim" aria-hidden="true"></div>\n'
+        '    <div class="rc-scroll-topbar">\n'
+        f'      <span class="rc-scroll-pill">{label}</span>\n'
+        '      <div class="rc-scroll-controls">\n'
+        '        <span class="rc-scroll-status" aria-live="polite">SCROLL TO EXPLORE <span class="rc-scroll-pct">0%</span></span>\n'
+        '        <button type="button" class="rc-auto-loop-btn" aria-pressed="false">▶ Auto Loop</button>\n'
+        "      </div>\n"
+        "    </div>\n"
+        '    <div class="rc-scroll-card">\n'
+        f'      <h3 class="rc-scroll-card-title">{title}</h3>\n'
+        f"      {caption_html}\n"
+        '      <div class="rc-scroll-progress-track" aria-hidden="true">'
+        '<div class="rc-scroll-progress-bar"></div></div>\n'
+        "    </div>\n"
+        "  </div>\n"
+        "</section>"
+    )
+
+
+def inject_scroll_bands_into_html(
+    html: str,
+    scroll_bands: list[dict[str, Any]],
+    out_dir: Path | None = None,
+) -> str:
+    """Inject multi-band scroll-scrubbed canvas CSS, sections, and JS into HTML deterministically."""
+    if not scroll_bands:
+        return html
+
+    normalized = _normalize_scroll_bands(scroll_bands, out_dir=out_dir)
+
+    updated = html
+    unplaced: list[str] = []
+    for zero_idx, band in enumerate(normalized):
+        markup = _render_scroll_band_markup(band, zero_idx)
+        marker = _SCROLL_MARKER_TEMPLATE.format(index=zero_idx + 1)
+        if marker in updated:
+            updated = updated.replace(marker, markup, 1)
+        else:
+            unplaced.append(markup)
+
+    if unplaced:
+        section_close_matches = list(re.finditer(r"</section>", updated, flags=re.IGNORECASE))
+        if section_close_matches:
+            # Spread unplaced bands cleanly across existing section boundaries so bands stay interleaved.
+            anchor_indices: list[int] = []
+            step = max(1, len(section_close_matches) // len(unplaced))
+            for k in range(len(unplaced)):
+                match_idx = min(len(section_close_matches) - 1, k * step)
+                anchor_indices.append(section_close_matches[match_idx].end())
+            # Insert from back to front to preserve character offsets.
+            paired = sorted(zip(anchor_indices, unplaced), key=lambda pair: pair[0], reverse=True)
+            for pos, markup in paired:
+                updated = f"{updated[:pos]}\n{markup}\n{updated[pos:]}"
+        else:
+            body_close = re.search(r"</body>", updated, flags=re.IGNORECASE)
+            joined = "\n".join(unplaced)
+            if body_close:
+                pos = body_close.start()
+                updated = f"{updated[:pos]}\n{joined}\n{updated[pos:]}"
+            else:
+                updated = f"{updated}\n{joined}"
+
+    if 'id="refcraft-scroll-styles"' not in updated:
+        head_close = re.search(r"</head>", updated, flags=re.IGNORECASE)
+        if head_close:
+            pos = head_close.start()
+            updated = f"{updated[:pos]}\n{_SCROLL_CSS}\n{updated[pos:]}"
+        else:
+            updated = f"{_SCROLL_CSS}\n{updated}"
+
+    safe_json = json.dumps(normalized, ensure_ascii=False).replace("</", "<\\/")
+    script_block = _SCROLL_JS_TEMPLATE.format(band_json=safe_json)
+    if 'id="refcraft-scroll-engine"' not in updated:
+        body_close = re.search(r"</body>", updated, flags=re.IGNORECASE)
+        if body_close:
+            pos = body_close.start()
+            updated = f"{updated[:pos]}\n{script_block}\n{updated[pos:]}"
+        else:
+            updated = f"{updated}\n{script_block}"
+
+    return updated
 
 
 def _build_web_prompt(
@@ -25,6 +566,7 @@ def _build_web_prompt(
     spec: DesignSpec,
     tokens_block: str,
     critique_feedback: CritiqueResult | None,
+    scroll_bands: list[dict[str, Any]] | None = None,
 ) -> str:
     """Construct the constrained web generation prompt anchored to DesignSpec tokens."""
     cadence_lines = "\n".join(f"  {i}. {sec}" for i, sec in enumerate(spec.section_cadence, start=1))
@@ -34,6 +576,24 @@ def _build_web_prompt(
     anti_slop_lines = "\n".join(f"  - {rule}" for rule in spec.anti_slop_rules)
     if not anti_slop_lines:
         anti_slop_lines = "  - Avoid generic purple/cyan gradients, identical 3-card emoji grids, and filler slogans."
+
+    scroll_section = ""
+    if scroll_bands:
+        band_lines = []
+        for idx, band in enumerate(scroll_bands[:4], start=1):
+            marker = _SCROLL_MARKER_TEMPLATE.format(index=idx)
+            band_lines.append(
+                f"  - Place `{marker}` verbatim at an editorial beat for `{band.get('label', idx)}` — "
+                f"\"{band.get('title', f'Band {idx}')}\"."
+            )
+        scroll_section = (
+            "\n\nINTERLEAVED SCROLL-SCRUBBED STORY BANDS (MANDATORY PLACEHOLDERS):\n"
+            "Do NOT hand-code any `<canvas>` video scrubber or scroll script yourself — RefCraft injects the verified "
+            "DesignSpec-styled canvas engine directly at these HTML comments:\n"
+            + "\n".join(band_lines)
+            + "\nPlace each comment BETWEEN distinct narrative/spec sections (e.g. band 1 right after hero, remaining bands "
+            "interleaved between proof, detail, and closing editorial sections), never stacked back-to-back."
+        )
 
     critique_patch = format_critique_patch(critique_feedback)
     critique_section = f"\n\n{critique_patch}" if critique_patch else ""
@@ -73,6 +633,7 @@ def _build_web_prompt(
         "4. Ensure WCAG AA contrast (>= 4.5:1) on all body text, buttons, and subtle muted captions, plus responsive "
         "layout at both 1440px desktop and 390px mobile viewports.\n"
         "5. Output ONLY complete, valid HTML starting with `<!DOCTYPE html>` and no markdown fences."
+        f"{scroll_section}"
         f"{critique_section}"
     )
 
@@ -84,12 +645,16 @@ def build_web(
     critique_feedback: CritiqueResult | None = None,
     model: str | None = None,
     client: genai.Client | None = None,
+    scroll_bands: list[dict[str, Any]] | None = None,
 ) -> Path:
     """Generate a token-locked self-contained index.html in out_dir and return its Path."""
+    if scroll_bands and len(scroll_bands) > 4:
+        raise ValueError(f"RefCraft supports at most 4 scroll bands per page, got {len(scroll_bands)}")
+
     active_client = get_genai_client(client)
     active_model = resolve_gemini_model(model)
     tokens_block = build_css_tokens(spec)
-    prompt = _build_web_prompt(user_prompt, spec, tokens_block, critique_feedback)
+    prompt = _build_web_prompt(user_prompt, spec, tokens_block, critique_feedback, scroll_bands=scroll_bands)
 
     response = generate_content_with_retry(
         active_client,
@@ -106,9 +671,12 @@ def build_web(
     html = ensure_tokens_in_html(html, tokens_block)
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    if scroll_bands:
+        html = inject_scroll_bands_into_html(html, scroll_bands, out_dir=out_dir)
+
     out_path = out_dir / "index.html"
     out_path.write_text(html, encoding="utf-8")
     return out_path
 
 
-__all__ = ["build_web"]
+__all__ = ["build_web", "inject_scroll_bands_into_html"]

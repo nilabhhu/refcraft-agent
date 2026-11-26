@@ -159,6 +159,9 @@ def test_build_synthesis_prompt_includes_references_and_anti_slop_rules() -> Non
     assert "60/30/10" in prompt
     assert "WCAG AA" in prompt
     assert "Cross-pollinate, never clone" in prompt
+    assert "Strict 3-Way Trait Decomposition" in prompt
+    assert "spacing_grid" in prompt and "type_scale" in prompt and "tonal_temperature" in prompt
+    assert "source_notes" in prompt
     assert "Ref 1" in prompt and "Ref 2" in prompt and "Ref 3" in prompt
     assert "purple/indigo-to-cyan" in prompt
 
@@ -190,7 +193,7 @@ def test_synthesize_design_spec_with_mock_client_writes_json_and_caps_images(tmp
                 title=f"Reference {ref_idx}",
                 screenshot_paths=shots,
                 fonts=["Instrument Serif", "Plus Jakarta Sans"],
-                colors_hex=["#F6F5F1", "#141413", "#C8461E"],
+                colors_hex=["#F6F5F1", "#141413", "#2563EB"],
                 border_radii=["6px"],
                 spacing_notes=["48px section rhythm"],
                 layout_summary="Asymmetric editorial grid",
@@ -245,3 +248,24 @@ def test_synthesize_normalizes_bare_hex_palette_colors(tmp_path: Path) -> None:
     )
     assert spec.palette.bg == "#FAFAF8"
     assert spec.palette.surface == "#FFFFFF"
+
+
+def test_synthesize_shifts_accent_when_matching_reference_brand_color(tmp_path: Path) -> None:
+    refs = [
+        ExtractedStyles(
+            url="https://example.org/brand-ref",
+            title="Brand Ref",
+            colors_hex=["#F6F5F1", "#141413", "#C8461E"],
+        )
+    ]
+    fake_client = _FakeGenAIClient(_sample_spec_json())
+    spec = synthesize_design_spec(
+        niche="Precision robotics telemetry dashboard",
+        target_format="web",
+        user_prompt="Create an original telemetry dashboard",
+        refs=refs,
+        out_dir=tmp_path,
+        model="gemini-4-hydrogen",
+        client=fake_client,  # type: ignore[arg-type]
+    )
+    assert spec.palette.accent != "#C8461E"

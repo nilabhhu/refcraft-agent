@@ -27,8 +27,6 @@ _FORMAT_QUERY_HINTS: dict[TargetFormat, str] = {
 
 _BLOCKED_HOST_EXACT = frozenset(
     {
-        "pin.it",
-        "pinterest.com",
         "youtube.com",
         "youtu.be",
         "m.youtube.com",
@@ -40,7 +38,7 @@ _BLOCKED_HOST_EXACT = frozenset(
     }
 )
 
-_BLOCKED_HOST_PREFIXES = ("pinterest.", "login.", "signin.", "auth.", "accounts.", "sso.")
+_BLOCKED_HOST_PREFIXES = ("login.", "signin.", "auth.", "accounts.", "sso.")
 _LOGIN_PATH_RE = re.compile(
     r"(?:^|/)(?:login|signin|sign-in|signup|sign-up|auth|oauth2?|sso|register|session/new)(?:/|$)",
     re.IGNORECASE,
@@ -93,6 +91,19 @@ def _normalize_domain(url: str) -> str:
     return host.removeprefix("www.")
 
 
+def is_pinterest_url(url: str) -> bool:
+    """Return True when the URL targets a Pinterest domain or ``pin.it`` short link."""
+    host = _normalize_domain(url)
+    if not host:
+        return False
+    return (
+        host == "pin.it"
+        or host == "pinterest.com"
+        or host.startswith("pinterest.")
+        or ".pinterest." in host
+    )
+
+
 def _clean_http_url(raw_url: str) -> str | None:
     """Validate and normalize an HTTP(S) URL, returning None if malformed."""
     candidate = raw_url.strip()
@@ -123,14 +134,20 @@ def _clean_http_url(raw_url: str) -> str | None:
     )
 
 
-def _is_filtered_reference(url: str, title: str = "") -> bool:
-    """Return True when a search result points to a login wall, internal IP, Pinterest, YouTube, or noise."""
+def _is_filtered_reference(url: str, title: str = "", *, include_pinterest: bool = True) -> bool:
+    """Return True when a search result points to a login wall, internal IP, YouTube, or disallowed host."""
     parsed = urlparse(url)
     host = _normalize_domain(url)
     if not host or not is_public_http_url(url):
         return True
 
-    if host in _BLOCKED_HOST_EXACT or host.endswith(".youtube.com") or ".pinterest." in host:
+    if is_pinterest_url(url):
+        if not include_pinterest:
+            return True
+        if not (parsed.path or "").strip("/"):
+            return True
+
+    if host in _BLOCKED_HOST_EXACT or host.endswith(".youtube.com"):
         return True
     if any(host.startswith(prefix) for prefix in _BLOCKED_HOST_PREFIXES):
         return True
@@ -268,6 +285,8 @@ def _collect_filtered_hits(
     seen_domains: set[str],
     allowlist_set: set[str],
     count: int,
+    *,
+    include_pinterest: bool = True,
 ) -> None:
     """Filter, domain-deduplicate, and prefer deep links over bare gallery root pages."""
     ranked: list[tuple[int, str, str, str]] = []
@@ -276,7 +295,7 @@ def _collect_filtered_hits(
         if cleaned_url is None:
             continue
         title = hit.get("title", "").strip()
-        if _is_filtered_reference(cleaned_url, title):
+        if _is_filtered_reference(cleaned_url, title, include_pinterest=include_pinterest):
             continue
 
         domain = _normalize_domain(cleaned_url)
@@ -305,6 +324,7 @@ def find_niche_references(
     count: int = 3,
     custom_urls: list[str] | None = None,
     *,
+    include_pinterest: bool = True,
     active_settings: Settings | None = None,
 ) -> list[dict[str, str]]:
     """Discover up to ``count`` curated niche reference URLs across Tavily, Serper, or DDGS."""
@@ -341,7 +361,14 @@ def find_niche_references(
                 fetch_limit,
                 include_domains=allowlist,
             )
-            _collect_filtered_hits(hits, collected, seen_domains, allowlist_set, count)
+            _collect_filtered_hits(
+                hits,
+                collected,
+                seen_domains,
+                allowlist_set,
+                count,
+                include_pinterest=include_pinterest,
+            )
             if len(collected) < count:
                 broad_hits = _search_tavily(
                     f"{cleaned_niche} {hint}",
@@ -349,7 +376,14 @@ def find_niche_references(
                     fetch_limit,
                     include_domains=None,
                 )
-                _collect_filtered_hits(broad_hits, collected, seen_domains, allowlist_set, count)
+                _collect_filtered_hits(
+                    broad_hits,
+                    collected,
+                    seen_domains,
+                    allowlist_set,
+                    count,
+                    include_pinterest=include_pinterest,
+                )
         except Exception as exc:
             logger.warning("Tavily search failed, falling back: %s", exc)
 
@@ -362,10 +396,24 @@ def find_niche_references(
                 serper_key,
                 fetch_limit,
             )
-            _collect_filtered_hits(hits, collected, seen_domains, allowlist_set, count)
+            _collect_filtered_hits(
+                hits,
+                collected,
+                seen_domains,
+                allowlist_set,
+                count,
+                include_pinterest=include_pinterest,
+            )
             if len(collected) < count:
                 broad_hits = _search_serper(f"{cleaned_niche} {hint}", serper_key, fetch_limit)
-                _collect_filtered_hits(broad_hits, collected, seen_domains, allowlist_set, count)
+                _collect_filtered_hits(
+                    broad_hits,
+                    collected,
+                    seen_domains,
+                    allowlist_set,
+                    count,
+                    include_pinterest=include_pinterest,
+                )
         except Exception as exc:
             logger.warning("Serper search failed, falling back: %s", exc)
 
@@ -386,7 +434,14 @@ def find_niche_references(
                 break
             try:
                 hits = _search_ddgs(query, fetch_limit)
-                _collect_filtered_hits(hits, collected, seen_domains, allowlist_set, count)
+                _collect_filtered_hits(
+                    hits,
+                    collected,
+                    seen_domains,
+                    allowlist_set,
+                    count,
+                    include_pinterest=include_pinterest,
+                )
             except Exception as exc:
                 logger.warning("DDGS query failed (%s): %s", query, exc)
 
@@ -399,5 +454,6 @@ def find_niche_references(
 
 __all__ = [
     "find_niche_references",
+    "is_pinterest_url",
     "is_public_http_url",
 ]

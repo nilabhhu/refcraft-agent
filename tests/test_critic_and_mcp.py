@@ -25,6 +25,7 @@ from refcraft.schemas import (
     CritiqueResult,
     DesignSpec,
     ExtractedStyles,
+    ReferenceSourceNote,
     TypographySpec,
 )
 
@@ -34,6 +35,14 @@ def _sample_spec(target_format: str = "web") -> DesignSpec:
         niche="Precision grid telemetry",
         target_format=target_format,  # type: ignore[arg-type]
         reference_urls=["https://example.com"],
+        source_notes=[
+            ReferenceSourceNote(
+                url="https://example.com",
+                dimension_borrowed="spacing_grid",
+                what_was_abstracted="12-column density and vertical section padding",
+                what_was_deliberately_changed="Different serif/sans typography and hue-shifted vermilion accent",
+            )
+        ],
         palette=ColorPalette(
             bg="#F6F5F1",
             surface="#FFFFFF",
@@ -291,9 +300,112 @@ def test_pipeline_auto_refine_loop_writes_report(
     assert Path(report["artifact_path"]).is_file()
     assert (run_dir / "report.json").is_file()
     assert (run_dir / "design_spec.json").is_file()
+    assert (run_dir / "SOURCES.md").is_file()
+    assert report["sources_path"].endswith("SOURCES.md")
+    assert report["clone_risk_score"] == 0
+
+    sources_text = (run_dir / "SOURCES.md").read_text(encoding="utf-8")
+    assert "https://example.com" in sources_text
+    assert "spacing_grid" in sources_text
+    assert "Clone Risk Score:** 0/10" in sources_text
 
     # Round 2 builder prompt (call index 3) must contain the round 1 critique patch.
     assert "Missing metrics card grid" in fake_client.models.calls[3]["contents"]
+
+
+def test_critique_output_clone_risk_gate_blocks_derivative_output(tmp_path: Path) -> None:
+    preview_png = tmp_path / "output_viewport.png"
+    Image.new("RGB", (640, 360), "#F6F5F1").save(preview_png)
+    spec = _sample_spec("web")
+
+    high_clone_payload = CritiqueResult(
+        score=9,
+        passed=True,
+        clone_risk_score=6,
+        clone_flags=["copied split hero geometry"],
+        slop_detected=[],
+        issues=[],
+        summary="Polished but visually resembles Ref 1.",
+    ).model_dump_json()
+
+    res_clone = critique_output(
+        [preview_png],
+        [],
+        spec,
+        "Telemetry page",
+        client=_SingleResponseClient(high_clone_payload),  # type: ignore[arg-type]
+    )
+    assert res_clone.passed is False
+    assert res_clone.score <= 6
+    assert any(i.severity == "high" and i.area == "originality" for i in res_clone.issues)
+
+    flag_only_payload = CritiqueResult(
+        score=9,
+        passed=True,
+        clone_risk_score=3,
+        clone_flags=["reused identical top nav layout"],
+        slop_detected=[],
+        issues=[],
+        summary="Minor derivative nav.",
+    ).model_dump_json()
+
+    res_flag = critique_output(
+        [preview_png],
+        [],
+        spec,
+        "Telemetry page",
+        client=_SingleResponseClient(flag_only_payload),  # type: ignore[arg-type]
+    )
+    assert res_flag.passed is False
+    assert res_flag.score <= 6
+    assert any(i.severity == "high" and i.area == "originality" for i in res_flag.issues)
+
+
+def test_cli_build_displays_sources_and_originality(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def fake_pipeline(**kwargs: Any) -> dict[str, Any]:
+        return {
+            "niche": "Precision grid telemetry",
+            "target_format": "web",
+            "artifact_path": "outputs/demo/index.html",
+            "design_spec_path": "outputs/demo/design_spec.json",
+            "sources_path": "outputs/demo/SOURCES.md",
+            "preview_pngs": [],
+            "reference_urls": ["https://example.com"],
+            "source_notes": [
+                {
+                    "url": "https://example.com",
+                    "dimension_borrowed": "spacing_grid",
+                    "what_was_abstracted": "12-col rhythm",
+                    "what_was_deliberately_changed": "Font pairing & shifted accent",
+                }
+            ],
+            "rounds": [
+                {
+                    "round": 1,
+                    "score": 9,
+                    "clone_risk_score": 1,
+                    "clone_flags": [],
+                    "passed": True,
+                    "slop_detected": [],
+                    "issues": [],
+                }
+            ],
+            "final_score": 9,
+            "clone_risk_score": 1,
+            "clone_flags": [],
+            "passed": True,
+        }
+
+    monkeypatch.setattr("refcraft.cli.run_build_pipeline", fake_pipeline)
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        ["build", "--format", "web", "--niche", "Precision grid telemetry", "--prompt", "Build page"],
+    )
+    assert res.exit_code == 0
+    assert "SOURCES.md" in res.stdout
+    assert "1/10" in res.stdout
+    assert "spacing_grid" in res.stdout
 
 
 def test_mcp_server_registers_tools_and_cli_help() -> None:

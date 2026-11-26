@@ -22,6 +22,14 @@ def _seed_sample_run(output_dir: Path, run_id: str = "20261126_120000_web_test-n
             {
                 "target_format": "web",
                 "niche": "test niche",
+                "source_notes": [
+                    {
+                        "url": "https://example.com",
+                        "dimension_borrowed": "spacing_grid",
+                        "what_was_abstracted": "12-column rhythm",
+                        "what_was_deliberately_changed": "Distinct typography and hue-shifted accent",
+                    }
+                ],
                 "palette": {
                     "bg": "#F6F5F1",
                     "surface": "#FFFFFF",
@@ -43,12 +51,16 @@ def _seed_sample_run(output_dir: Path, run_id: str = "20261126_120000_web_test-n
                 "target_format": "web",
                 "niche": "test niche",
                 "final_score": 8,
+                "clone_risk_score": 1,
+                "clone_flags": [],
                 "passed": True,
                 "reference_urls": ["https://example.com"],
                 "rounds": [
                     {
                         "round": 1,
                         "score": 8,
+                        "clone_risk_score": 1,
+                        "clone_flags": [],
                         "passed": True,
                         "summary": "Clean layout alignment.",
                         "slop_detected": [],
@@ -70,7 +82,8 @@ def _seed_sample_run(output_dir: Path, run_id: str = "20261126_120000_web_test-n
 
 
 def test_dashboard_lists_and_serves_runs(tmp_path: Path) -> None:
-    _seed_sample_run(tmp_path)
+    run_dir = _seed_sample_run(tmp_path)
+    (run_dir / "SOURCES.md").write_text("# Sources\n- https://example.com\n", encoding="utf-8")
     app = create_dashboard_app(output_dir=tmp_path)
     with TestClient(app) as client:
         html = client.get("/")
@@ -81,7 +94,10 @@ def test_dashboard_lists_and_serves_runs(tmp_path: Path) -> None:
         assert len(runs) == 1
         assert runs[0]["final_score"] == 8
         assert runs[0]["passed"] is True
+        assert runs[0]["clone_risk_score"] == 1
+        assert len(runs[0]["source_notes"]) == 1
         assert "index.html" in runs[0]["artifacts"]
+        assert "SOURCES.md" in runs[0]["artifacts"]
         assert "round_1_previews/output_viewport.png" in runs[0]["previews"]
 
         detail = client.get(f"/api/runs/{runs[0]['run_id']}").json()

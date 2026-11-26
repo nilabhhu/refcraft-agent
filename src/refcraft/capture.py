@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import json
 import logging
 import re
 import shutil
@@ -10,8 +12,10 @@ import tempfile
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
-from urllib.parse import urlparse
+from typing import Any
+from urllib.parse import urljoin, urlparse
 
+from bs4 import BeautifulSoup
 import httpx
 import pymupdf
 import pypdfium2
@@ -22,6 +26,7 @@ from pptx import Presentation
 from refcraft.cache import slugify
 from refcraft.config import PROJECT_ROOT
 from refcraft.schemas import ExtractedStyles, TargetFormat
+from refcraft.search import is_pinterest_url, is_public_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +216,18 @@ _DOM_EXTRACT_JS = """
 
 _SUBSET_FONT_PREFIX_RE = re.compile(r"^[A-Z]{6}\+")
 _VALID_HEX_RE = re.compile(r"^#[0-9A-F]{6}$")
+_PINIMG_URL_RE = re.compile(
+    r"https://i\.pinimg\.com/(?:originals|1200x|736x|564x|[0-9]+x)/[^\s\"'<>\\]+",
+    re.IGNORECASE,
+)
+_PINTEREST_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
 
 def _format_screenshot_path(image_path: Path, out_dir: Path) -> str:
@@ -262,6 +279,183 @@ def _float_rgb_to_hex(rgb_tuple: tuple[float, ...] | list[float] | None) -> str 
         b = max(0, min(255, round(rgb_tuple[2] * 255)))
         return f"#{r:02X}{g:02X}{b:02X}"
     return None
+
+
+async def _fetch_public_with_ssrf_redirects(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    max_hops: int = 6,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
+    """Fetch a public HTTP(S) URL while validating is_public_http_url on every redirect hop."""
+    current = url.strip()
+    for _ in range(max_hops + 1):
+        if not is_public_http_url(current):
+            raise ValueError(f"Blocked non-public or invalid URL target: {current!r}")
+        response = await client.get(current, follow_redirects=False, headers=headers)
+        if response.status_code in {301, 302, 303, 307, 308}:
+            location = response.headers.get("location")
+            if not location:
+                break
+            current = urljoin(str(response.url), location.strip())
+            continue
+        response.raise_for_status()
+        return response
+    raise ValueError(f"Exceeded max redirect hops ({max_hops}) while fetching {url!r}")
+
+
+def _pinimg_resolution_rank(url: str) -> tuple[int, int]:
+    """Score Pinterest image URLs so originals and 1200x rank highest."""
+    lower = url.lower()
+    if "i.pinimg.com/originals/" in lower:
+        return (5, len(url))
+    if "i.pinimg.com/1200x/" in lower:
+        return (4, len(url))
+    if "i.pinimg.com/736x/" in lower:
+        return (3, len(url))
+    if "i.pinimg.com/564x/" in lower:
+        return (2, len(url))
+    if "i.pinimg.com/" in lower:
+        return (1, len(url))
+    return (0, len(url))
+
+
+def _walk_json_for_images(node: Any, out: list[str]) -> None:
+    """Collect ImageObject and i.pinimg.com URLs recursively from JSON-LD payloads."""
+    if isinstance(node, dict):
+        node_type = str(node.get("@type") or "").lower()
+        keys = ("contentUrl", "url", "image", "thumbnailUrl") if "imageobject" in node_type else ("image", "contentUrl")
+        for key in keys:
+            val = node.get(key)
+            if isinstance(val, str) and val.startswith(("http://", "https://")):
+                out.append(val)
+            elif isinstance(val, (dict, list)):
+                _walk_json_for_images(val, out)
+        for v in node.values():
+            if isinstance(v, str) and "i.pinimg.com/" in v:
+                out.append(v)
+            elif isinstance(v, (dict, list)):
+                _walk_json_for_images(v, out)
+    elif isinstance(node, list):
+        for item in node:
+            _walk_json_for_images(item, out)
+
+
+def _extract_pinterest_image_candidates(html: str, base_url: str) -> tuple[str, list[str]]:
+    """Extract page title and prioritized public image candidates from Pinterest HTML."""
+    soup = BeautifulSoup(html, "html.parser")
+    raw_candidates: list[str] = []
+
+    for script in soup.find_all("script", attrs={"type": re.compile(r"ld\+json", re.IGNORECASE)}):
+        text = script.string or script.get_text() or ""
+        if not text.strip():
+            continue
+        try:
+            parsed = json.loads(text)
+            _walk_json_for_images(parsed, raw_candidates)
+        except Exception:
+            pass
+
+    for attr_name, attr_val in (("property", "og:image"), ("property", "og:image:secure_url"), ("name", "twitter:image")):
+        tag = soup.find("meta", attrs={attr_name: attr_val})
+        if tag and tag.get("content"):
+            raw_candidates.append(str(tag["content"]).strip())
+
+    for match in _PINIMG_URL_RE.findall(html):
+        raw_candidates.append(match.rstrip("\\"))
+
+    for img in soup.find_all("img"):
+        src = img.get("src")
+        if isinstance(src, str) and "i.pinimg.com/" in src:
+            raw_candidates.append(src.strip())
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_candidates:
+        resolved = urljoin(base_url, raw.strip())
+        if resolved in seen:
+            continue
+        if not is_public_http_url(resolved):
+            continue
+        seen.add(resolved)
+        deduped.append(resolved)
+
+    deduped.sort(key=_pinimg_resolution_rank, reverse=True)
+
+    title = ""
+    og_title = soup.find("meta", attrs={"property": "og:title"})
+    if og_title and og_title.get("content"):
+        title = str(og_title["content"]).strip()
+    elif soup.title and soup.title.string:
+        title = soup.title.string.strip()
+
+    return title, deduped
+
+
+async def _capture_pinterest_pin(
+    url: str,
+    out_dir: Path,
+    *,
+    ref_dir: Path | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> ExtractedStyles | None:
+    """Capture public high-res i.pinimg.com visual reference without logging into Pinterest."""
+    if not is_public_http_url(url):
+        logger.warning("Blocked non-public Pinterest URL: %s", url)
+        return None
+
+    target_dir = ref_dir if ref_dir is not None else _make_ref_dir(out_dir, 1, url)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(follow_redirects=False, timeout=20.0)
+    try:
+        page_resp = await _fetch_public_with_ssrf_redirects(client, url, headers=_PINTEREST_HEADERS)
+        title, candidates = _extract_pinterest_image_candidates(page_resp.text, str(page_resp.url))
+        if not candidates:
+            logger.warning("No public i.pinimg.com/og:image candidate found for %s", url)
+            return None
+
+        saved_path: Path | None = None
+        width = 0
+        height = 0
+        for img_url in candidates[:5]:
+            try:
+                img_resp = await _fetch_public_with_ssrf_redirects(
+                    client,
+                    img_url,
+                    headers={"User-Agent": _PINTEREST_HEADERS["User-Agent"], "Accept": "image/*,*/*;q=0.8"},
+                )
+                with Image.open(io.BytesIO(img_resp.content)) as pil_img:
+                    rgb = pil_img.convert("RGB")
+                    width, height = rgb.size
+                    saved_path = target_dir / "pinterest_ref.png"
+                    rgb.save(saved_path, format="PNG")
+                break
+            except Exception as exc:
+                logger.warning("Pinterest image candidate failed (%s): %s", img_url, exc)
+
+        if saved_path is None or not saved_path.is_file():
+            return None
+
+        colors_hex = _sample_image_hex_colors(saved_path, limit=10)
+        return ExtractedStyles(
+            url=url,
+            title=title or "Pinterest Moodboard Reference",
+            screenshot_paths=[_format_screenshot_path(saved_path, out_dir)],
+            fonts=[],
+            colors_hex=colors_hex,
+            border_radii=[],
+            spacing_notes=[f"image resolution: {width}x{height}px"],
+            layout_summary="Pinterest visual moodboard reference",
+        )
+    except Exception as exc:
+        logger.warning("Pinterest capture failed for %s: %s", url, exc)
+        return None
+    finally:
+        if owns_client:
+            await client.aclose()
 
 
 def _make_ref_dir(out_dir: Path, index: int, label: str) -> Path:
@@ -680,7 +874,9 @@ async def capture_references(
         lower = item.lower()
         parsed = urlparse(item)
         if lower.startswith(("http://", "https://")):
-            if target_format == "pdf" and parsed.path.lower().endswith(".pdf"):
+            if is_pinterest_url(item):
+                classified.append((idx, item, "pinterest"))
+            elif target_format == "pdf" and parsed.path.lower().endswith(".pdf"):
                 classified.append((idx, item, "pdf_url"))
             else:
                 classified.append((idx, item, "web"))
@@ -706,7 +902,16 @@ async def capture_references(
             for idx, item, kind in classified:
                 ref_dir = _make_ref_dir(out_dir, idx, item)
                 try:
-                    if kind == "web":
+                    if kind == "pinterest":
+                        extracted = await _capture_pinterest_pin(
+                            item,
+                            out_dir,
+                            ref_dir=ref_dir,
+                            http_client=http_client,
+                        )
+                        if extracted is not None:
+                            results.append(extracted)
+                    elif kind == "web":
                         assert browser is not None
                         extracted = await _capture_web_url(browser, item, target_format, out_dir, ref_dir)
                         results.append(extracted)
@@ -756,4 +961,5 @@ async def capture_references(
 __all__ = [
     "capture_references",
     "capture_local_apk_screen",
+    "_capture_pinterest_pin",
 ]

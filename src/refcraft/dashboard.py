@@ -33,6 +33,7 @@ _ARTIFACT_ORDER = (
     "document.html",
     "deck.pptx",
     "slides_preview.html",
+    "SOURCES.md",
     "report.json",
     "design_spec.json",
 )
@@ -92,6 +93,11 @@ def _collect_run_summary(run_dir: Path) -> dict[str, Any]:
     rounds = report.get("rounds") if isinstance(report.get("rounds"), list) else []
     latest_round = rounds[-1] if rounds and isinstance(rounds[-1], dict) else {}
     raw_refs = report.get("reference_urls") if isinstance(report.get("reference_urls"), list) else []
+    raw_notes = spec.get("source_notes") if isinstance(spec.get("source_notes"), list) else (
+        report.get("source_notes") if isinstance(report.get("source_notes"), list) else []
+    )
+    clone_risk = report.get("clone_risk_score", latest_round.get("clone_risk_score", 0))
+    clone_flags = report.get("clone_flags") or latest_round.get("clone_flags") or []
 
     return {
         "run_id": run_id,
@@ -100,9 +106,13 @@ def _collect_run_summary(run_dir: Path) -> dict[str, Any]:
         "prompt": report.get("prompt") or "",
         "final_score": report.get("final_score"),
         "passed": bool(report.get("passed")) if "passed" in report else False,
+        "clone_risk_score": clone_risk if clone_risk is not None else 0,
+        "clone_flags": [str(f) for f in clone_flags],
         "rounds_count": len(rounds),
         "slop_detected": latest_round.get("slop_detected") or [],
         "reference_urls": [str(u) for u in raw_refs],
+        "source_notes": [n for n in raw_notes if isinstance(n, dict)],
+        "sources_path": report.get("sources_path") or ("SOURCES.md" if (run_dir / "SOURCES.md").is_file() else ""),
         "palette": {
             "bg": palette.get("bg") or palette.get("primary_bg"),
             "surface": palette.get("surface") or palette.get("surface_bg"),
@@ -589,13 +599,28 @@ async function selectRun(runId) {
       const slop = (rd.slop_detected || []).length
         ? `<div class="detail-sub">Slop detected: ${esc(rd.slop_detected.join(", "))}</div>`
         : `<div class="detail-sub">Slop detected: none</div>`;
+      const rdClone = rd.clone_risk_score != null ? ` · Clone Risk ${esc(rd.clone_risk_score)}/10` : "";
+      const rdCloneFlags = (rd.clone_flags || []).length
+        ? `<div class="detail-sub">Clone flags: ${esc(rd.clone_flags.join(", "))}</div>`
+        : "";
       const rdNum = rd.round ?? rd.round_number ?? "?";
       const summary = rd.summary || rd.verdict || "";
       return `<div style="margin-bottom:12px;">
-        <strong>Round ${esc(rdNum)} — ${esc(rd.score)}/10</strong>${summary ? `: ${esc(summary)}` : ""}
+        <strong>Round ${esc(rdNum)} — ${esc(rd.score)}/10${rdClone}</strong>${summary ? `: ${esc(summary)}` : ""}
         ${slop}
+        ${rdCloneFlags}
         ${issues ? `<ul class="issue-list">${issues}</ul>` : ""}
       </div>`;
+    }).join("");
+    const sourceNotesHtml = (s.source_notes || []).map((note) => {
+      const safeUrl = String(note.url || "");
+      const lower = safeUrl.toLowerCase();
+      const urlHtml = (lower.startsWith("https://") || lower.startsWith("http://"))
+        ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(safeUrl)}</a>`
+        : esc(safeUrl);
+      return `<li><strong>[${esc(note.dimension_borrowed || "trait")}]</strong> ${urlHtml}<br/>
+        <span class="detail-sub">Abstracted: ${esc(note.what_was_abstracted || "")} · Changed: ${esc(note.what_was_deliberately_changed || "")}</span>
+      </li>`;
     }).join("");
     const refsHtml = (s.reference_urls || []).map((u) => {
       const safeStr = String(u || "");
@@ -605,6 +630,9 @@ async function selectRun(runId) {
       }
       return `<li>${esc(safeStr)}</li>`;
     }).join("");
+    const cloneScore = s.clone_risk_score != null ? Number(s.clone_risk_score) : 0;
+    const cloneFlags = Array.isArray(s.clone_flags) ? s.clone_flags : [];
+    const cloneOk = cloneScore < 5 && cloneFlags.length === 0;
     const warningBanner = report.warning
       ? `<div class="job-banner" style="display:block;margin-bottom:12px;">${esc(report.warning)}</div>`
       : "";
@@ -615,7 +643,10 @@ async function selectRun(runId) {
           <h3 class="detail-title">${esc(s.niche)}</h3>
           <div class="detail-sub">${esc(s.run_id)} · format=${esc(s.format)} · fonts=${esc(s.typography?.display_font || "?")} / ${esc(s.typography?.body_font || "?")}</div>
         </div>
-        <span class="score-badge ${s.passed ? "pass" : "warn"}">Final ${esc(s.final_score ?? "n/a")}/10</span>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <span class="score-badge ${cloneOk ? "pass" : "warn"}">Clone Risk ${esc(cloneScore)}/10</span>
+          <span class="score-badge ${s.passed ? "pass" : "warn"}">Final ${esc(s.final_score ?? "n/a")}/10</span>
+        </div>
       </div>
       ${warningBanner}
       ${s.prompt ? `<p style="font-size:14px;margin:12px 0;">${esc(s.prompt)}</p>` : ""}
@@ -625,6 +656,7 @@ async function selectRun(runId) {
       <div class="rounds-box">
         <h2>Critique &amp; References</h2>
         ${roundsHtml || '<div class="empty">No round critique stored.</div>'}
+        ${sourceNotesHtml ? `<div class="detail-sub" style="margin-top:8px;">Reference Sources &amp; Trait Decomposition:</div><ul class="issue-list">${sourceNotesHtml}</ul>` : ""}
         ${refsHtml ? `<div class="detail-sub" style="margin-top:8px;">References:</div><ul class="issue-list">${refsHtml}</ul>` : ""}
       </div>
     `;

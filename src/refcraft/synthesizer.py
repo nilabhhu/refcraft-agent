@@ -17,7 +17,7 @@ from PIL import Image
 from refcraft.builders.base import generate_content_with_retry, redact_sensitive_text, strip_code_fences
 from refcraft.cache import get_cache_dir, get_pinned_dir
 from refcraft.config import PROJECT_ROOT, Settings, settings
-from refcraft.quality_gate import auto_fix_palette_contrast
+from refcraft.quality_gate import auto_fix_palette_contrast, enforce_palette_originality
 from refcraft.schemas import DesignSpec, ExtractedStyles, TargetFormat
 
 logger = logging.getLogger(__name__)
@@ -103,22 +103,29 @@ def _prepare_image_part(path: Path, max_width: int = 1400) -> types.Part:
 
 
 def _build_cross_pollination_rule(ref_count: int) -> str:
-    """Return cross-pollination guidance tailored to the number of inspected references."""
+    """Return strict 3-way trait decomposition guidance tailored to reference count."""
     if ref_count >= 3:
         return (
-            "1. Cross-pollinate, never clone: synthesize layout rhythm and section cadence from Ref 1, "
-            "typographic scale and whitespace generosity from Ref 2, and color mood and surface hierarchy "
-            "from Ref 3."
+            "1. Cross-pollinate, never clone (Strict 3-Way Trait Decomposition): take AT MOST ONE abstract "
+            "structural dimension from any single reference — Ref 1: `spacing_grid` (spacing/grid proportions "
+            "only), Ref 2: `type_scale` (typographic scale ratio only, using a DIFFERENT display/body/mono font "
+            "pairing), Ref 3: `tonal_temperature` (surface temperature/contrast polarity only, with hue-shifted "
+            "accents). Explicitly NEVER copy any reference's hero geometry, nav bar structure, exact brand hexes, "
+            "exact font pairing, or copy."
         )
     if ref_count == 2:
         return (
-            "1. Cross-pollinate, never clone: blend layout rhythm and section cadence from Ref 1 with "
-            "typographic scale, whitespace generosity, and color/surface hierarchy from Ref 2."
+            "1. Cross-pollinate, never clone (Strict Trait Decomposition): take AT MOST ONE abstract structural "
+            "dimension per reference — Ref 1: `spacing_grid` or `layout_rhythm` only; Ref 2: `type_scale` or "
+            "`tonal_temperature` only — while choosing a DIFFERENT font pairing, hue-shifted accent colors, and "
+            "original hero/nav geometry. Never copy brand hexes, font pairings, or copy."
         )
     if ref_count == 1:
         return (
-            "1. Cross-pollinate, never clone: preserve the structural restraint and visual pacing of Ref 1 "
-            "while adapting its typography and tonal system originally to the target niche."
+            "1. Cross-pollinate, never clone (Strict Trait Decomposition): take AT MOST ONE abstract structural "
+            "dimension from Ref 1 (`spacing_grid` or `layout_rhythm`), and deliberately invent a fresh font "
+            "pairing, hue-shifted palette, and original hero/nav structure. Never copy brand hexes, font pairings, "
+            "hero geometry, or copy."
         )
     return (
         "1. First-principles editorial synthesis: no reference screenshots were captured, so derive a cohesive, "
@@ -184,9 +191,13 @@ def _build_synthesis_prompt(
         "generic purple/indigo-to-cyan gradients, identical 3-column emoji icon card grids, floating neon glow "
         "blobs, generic filler slogans (e.g., 'Unlock the future of...', 'Next-gen AI platform'), and noisy "
         "heavy borders — unless explicitly justified by the inspected references.\n"
-        f"4. Format-aware tokens: {format_guidance}\n\n"
-        "Return ONLY valid JSON matching the DesignSpec schema. Populate `reference_urls` with the actual "
-        "reference URLs inspected, and explain your token synthesis rationale concisely in `synthesis_notes`."
+        f"4. Format-aware tokens: {format_guidance}\n"
+        "5. Source Transparency & Anti-Cloning Accountability: populate `DesignSpec.source_notes` with one entry "
+        "per inspected reference URL specifying `url`, `dimension_borrowed` (one of `spacing_grid`, `type_scale`, "
+        "`tonal_temperature`, `layout_rhythm`), `what_was_abstracted`, and `what_was_deliberately_changed` "
+        "(confirming different fonts, hue-shifted accent colors, and distinct hero/nav structure).\n\n"
+        "Return ONLY valid JSON matching the DesignSpec schema. Populate `reference_urls` and `source_notes` "
+        "for the inspected references, and explain your token synthesis rationale concisely in `synthesis_notes`."
     )
 
 
@@ -296,6 +307,7 @@ def synthesize_design_spec(
         raise ValueError("Gemini returned an empty response while synthesizing DesignSpec.")
 
     spec = _normalize_design_spec_payload(str(raw_text))
+    spec = enforce_palette_originality(spec, refs)
     spec = auto_fix_palette_contrast(spec)
     if not spec.reference_urls and refs:
         spec = spec.model_copy(update={"reference_urls": [ref.url for ref in refs]})

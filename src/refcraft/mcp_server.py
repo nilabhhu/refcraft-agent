@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import secrets
 from pathlib import Path
@@ -13,8 +14,9 @@ except ImportError:
     from mcp.server.mcpserver import MCPServer as FastMCP
 
 from refcraft.config import PROJECT_ROOT, settings
-from refcraft.pipeline import inspect_niche_references, run_build_pipeline
+from refcraft.pipeline import _format_output_path, inspect_niche_references, run_build_pipeline
 from refcraft.schemas import TargetFormat
+from refcraft.scroll_frames import extract_scroll_band, parse_scroll_video_spec
 from refcraft.search import is_public_http_url
 
 _VALID_FORMATS = ("web", "pdf", "ppt", "apk")
@@ -68,12 +70,42 @@ def _validate_mcp_urls(urls: list[str] | None) -> list[str] | None:
     return urls
 
 
+def _resolve_and_check_mcp_path(raw_path: str) -> Path:
+    """Resolve a local path and block escapes outside PROJECT_ROOT unless explicitly enabled."""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        raise ValueError("Path argument cannot be empty.")
+    raw = Path(cleaned)
+    candidate = (raw if raw.is_absolute() else PROJECT_ROOT / raw).resolve()
+    if not _allow_external_local_refs() and not candidate.is_relative_to(PROJECT_ROOT.resolve()):
+        raise ValueError(
+            f"Local path outside project root is blocked in MCP mode: {raw_path!r}. "
+            "Set REFCRAFT_ALLOW_LOCAL_REFS=1 to allow external local files."
+        )
+    return candidate
+
+
+def _validate_mcp_scroll_videos(scroll_videos: list[str] | None) -> list[str] | None:
+    """Validate optional scroll-video specs and enforce PROJECT_ROOT confinement."""
+    if not scroll_videos:
+        return scroll_videos
+    if len(scroll_videos) > 4:
+        raise ValueError(f"At most 4 scroll bands are supported per page, got {len(scroll_videos)}.")
+    normalized: list[str] = []
+    for idx, item in enumerate(scroll_videos, start=1):
+        _, label, title, caption, media_path = parse_scroll_video_spec(item, idx)
+        resolved_media = _resolve_and_check_mcp_path(str(media_path))
+        normalized.append(f"{label}|{title}|{caption}|{resolved_media}")
+    return normalized
+
+
 @mcp.tool()
 async def refcraft_inspect_refs(
     target_format: str,
     niche: str,
     urls: list[str] | None = None,
     use_cache: bool = True,
+    include_pinterest: bool = True,
 ) -> dict[str, Any]:
     """Search, capture, and synthesize a reference-grounded DesignSpec for a target format and niche.
 
@@ -82,6 +114,7 @@ async def refcraft_inspect_refs(
         niche: Domain or aesthetic niche to research (e.g. 'fintech analytics').
         urls: Optional list of custom reference URLs or in-repo PDF/PPTX paths.
         use_cache: Reuse cached captured references when available.
+        include_pinterest: Allow Pinterest visual pin search/capture alongside editorial references.
     """
     fmt = _validate_format(target_format)
     safe_urls = _validate_mcp_urls(urls)
@@ -91,6 +124,7 @@ async def refcraft_inspect_refs(
         custom_urls=safe_urls,
         use_cache=use_cache,
         include_adb=False,
+        include_pinterest=include_pinterest,
     )
     return {
         "target_format": fmt,
@@ -109,6 +143,9 @@ async def refcraft_build(
     urls: list[str] | None = None,
     max_rounds: int = 2,
     use_cache: bool = True,
+    include_pinterest: bool = True,
+    scroll_videos: list[str] | None = None,
+    generate_flow_prompts: bool = False,
 ) -> dict[str, Any]:
     """Run the full RefCraft reference-to-critique build pipeline for Web, PDF, PPTX, or APK UI.
 
@@ -119,9 +156,13 @@ async def refcraft_build(
         urls: Optional custom reference URLs or in-repo PDF/PPTX files.
         max_rounds: Maximum build + visual self-critique refinement rounds (default 2).
         use_cache: Reuse cached niche references when available.
+        include_pinterest: Allow Pinterest visual pin search/capture alongside editorial references.
+        scroll_videos: Optional list (1-4) of video clips (`clip.mp4` or `Label|Title|clip.mp4`) for web scroll bands.
+        generate_flow_prompts: Write flow_prompts.md with tailored Google Flow (Veo) multi-band video prompts.
     """
     fmt = _validate_format(target_format)
     safe_urls = _validate_mcp_urls(urls)
+    safe_videos = _validate_mcp_scroll_videos(scroll_videos)
     return await run_build_pipeline(
         target_format=fmt,
         niche=niche,
@@ -130,7 +171,57 @@ async def refcraft_build(
         max_rounds=max_rounds,
         use_cache=use_cache,
         include_adb=False,
+        include_pinterest=include_pinterest,
+        scroll_videos=safe_videos,
+        generate_flow_prompts_enabled=generate_flow_prompts,
     )
+
+
+@mcp.tool()
+async def refcraft_prepare_scroll_frames(
+    video_path: str,
+    band_id: str = "band_01",
+    label: str = "01 / SIGNATURE MOTION",
+    title: str = "",
+    caption: str = "Scroll through the sequence or toggle Auto Loop for continuous motion.",
+    out_dir: str = "outputs/scroll_pack",
+    fps: int = 16,
+    max_frames: int = 96,
+    max_width: int = 1280,
+) -> dict[str, Any]:
+    """Slice a local MP4/WebM clip into WebP scroll frames and manifest.json for RefCraft web bands.
+
+    Args:
+        video_path: Path to source video clip (.mp4/.mov/.webm) inside project root.
+        band_id: Slug identifier for frames/<band_id>/.
+        label: Eyebrow pill label displayed above the scroll stage.
+        title: Headline for the bottom-left progress card.
+        caption: Short caption inside the bottom-left progress card.
+        out_dir: Output root directory inside project root (default outputs/scroll_pack).
+        fps: Frame extraction rate (default 16).
+        max_frames: Maximum WebP frames per band (default 96).
+        max_width: Maximum frame pixel width (default 1280).
+    """
+    resolved_video = _resolve_and_check_mcp_path(video_path)
+    resolved_out = _resolve_and_check_mcp_path(out_dir)
+    resolved_title = title.strip() or resolved_video.stem.replace("_", " ").replace("-", " ").strip().title()
+    manifest = await asyncio.to_thread(
+        extract_scroll_band,
+        resolved_video,
+        band_id,
+        label,
+        resolved_title,
+        caption,
+        resolved_out,
+        fps=fps,
+        max_frames=max_frames,
+        max_width=max_width,
+    )
+    manifest_path = resolved_out / "frames" / manifest["band_id"] / "manifest.json"
+    return {
+        **manifest,
+        "manifest_path": _format_output_path(manifest_path),
+    }
 
 
 def run_stdio() -> None:
@@ -192,6 +283,7 @@ __all__ = [
     "mcp",
     "refcraft_inspect_refs",
     "refcraft_build",
+    "refcraft_prepare_scroll_frames",
     "run_stdio",
     "run_http",
 ]

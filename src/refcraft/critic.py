@@ -27,7 +27,7 @@ from refcraft.builders.base import (
 )
 from refcraft.cache import get_cache_dir, get_pinned_dir
 from refcraft.config import settings
-from refcraft.schemas import CritiqueResult, DesignSpec, ExtractedStyles, TargetFormat
+from refcraft.schemas import CritiqueIssue, CritiqueResult, DesignSpec, ExtractedStyles, TargetFormat
 from refcraft.synthesizer import _prepare_image_part, _resolve_screenshot_path
 
 logger = logging.getLogger(__name__)
@@ -302,12 +302,17 @@ def _build_critique_prompt(spec: DesignSpec, user_prompt: str, output_count: int
         "2. AI slop detection: flag any generic purple/indigo-to-cyan gradients, identical 3-column emoji icon cards, "
         "neon glow blobs, low text contrast (<4.5:1), cramped padding, or cliché marketing copy ('Unlock the future of...').\n"
         "3. Layout defects: check for clipped or overlapping text, horizontal overflow, broken alignment, empty dead space, "
-        "unbalanced columns, or unreadable small labels.\n\n"
+        "unbalanced columns, or unreadable small labels.\n"
+        "4. Reverse-Recognizability / Clone-Risk Audit: compare the rendered output PNGs side-by-side against each "
+        "reference screenshot. Score `clone_risk_score` from 0 (completely original inspired-by design) to 10 "
+        "(obvious recognizable clone) and list any derivative similarities in `clone_flags` — specifically flag "
+        "copied hero geometry, matching navigation bar structure, near-identical brand colors, copied font pairings, "
+        "or parallel section/copy patterns.\n\n"
         "SCORING CALIBRATION:\n"
-        "- 9-10: Publication-grade craft, crisp hierarchy, zero slop, zero layout defects.\n"
-        "- 8: Strong craft with at most minor polish suggestions (no high-severity defects).\n"
-        "- 1-7: Visible slop tells, contrast failures, layout crowding/overlap, or weak hierarchy — provide concrete `exact_fix` instructions.\n"
-        "Return ONLY valid JSON matching the CritiqueResult schema."
+        "- 9-10: Publication-grade craft, crisp hierarchy, zero slop, zero layout defects, clone_risk_score <= 2.\n"
+        "- 8: Strong craft with at most minor polish suggestions (no high-severity defects, clone_risk_score <= 4).\n"
+        "- 1-7: Visible slop tells, contrast failures, layout crowding/overlap, weak hierarchy, or clone risk >= 5 — provide concrete `exact_fix` instructions.\n"
+        "Return ONLY valid JSON matching the CritiqueResult schema (including `clone_risk_score` and `clone_flags`)."
     )
 
 
@@ -374,18 +379,40 @@ def critique_output(
 
     result = CritiqueResult.model_validate_json(strip_code_fences(str(raw_json)))
     merged_issues = list(result.issues)
+    seen_keys = {(it.area.lower(), it.problem.lower()) for it in merged_issues}
+
     if deterministic_issues:
-        seen_keys = {(it.area.lower(), it.problem.lower()) for it in merged_issues}
         for det in deterministic_issues:
             key = (det.area.lower(), det.problem.lower())
             if key not in seen_keys:
                 seen_keys.add(key)
                 merged_issues.append(det)
 
+    has_clone_risk = result.clone_risk_score >= 5 or len(result.clone_flags) > 0
+    if has_clone_risk:
+        flag_detail = "; ".join(result.clone_flags) if result.clone_flags else "derivative layout or palette similarity"
+        clone_issue = CritiqueIssue(
+            severity="high",
+            area="originality",
+            problem=(
+                f"Output shows elevated clone risk (clone_risk_score={result.clone_risk_score}/10): {flag_detail}."
+            ),
+            exact_fix=(
+                "Rework the hero geometry, card styling, surface proportions, and typography pairing so the artifact "
+                "is visibly distinct from every reference screenshot."
+            ),
+        )
+        clone_key = (clone_issue.area.lower(), clone_issue.problem.lower())
+        if clone_key not in seen_keys:
+            seen_keys.add(clone_key)
+            merged_issues.append(clone_issue)
+
     has_det_high = any(getattr(it, "severity", "") == "high" for it in (deterministic_issues or ()))
-    effective_score = min(result.score, 6) if has_det_high else result.score
-    deterministic_passed = (effective_score >= 8) and not any(
-        issue.severity == "high" for issue in merged_issues
+    effective_score = min(result.score, 6) if (has_det_high or has_clone_risk) else result.score
+    deterministic_passed = (
+        (effective_score >= 8)
+        and not has_clone_risk
+        and not any(issue.severity == "high" for issue in merged_issues)
     )
     return result.model_copy(
         update={

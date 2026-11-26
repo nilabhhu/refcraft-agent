@@ -28,8 +28,9 @@ from refcraft.quality_gate import (
     audit_pptx_geometry,
     auto_fix_palette_contrast,
     contrast_ratio,
+    enforce_palette_originality,
 )
-from refcraft.schemas import ColorPalette, CritiqueResult, DesignSpec, TypographySpec
+from refcraft.schemas import ColorPalette, CritiqueResult, DesignSpec, ExtractedStyles, TypographySpec
 from refcraft.search import is_public_http_url
 
 
@@ -272,3 +273,25 @@ def test_ssrf_guards_and_daily_quota_fast_skip(tmp_path: Path, monkeypatch: pyte
     )
     assert "supersecret123" not in scrubbed
     assert "alice" not in scrubbed
+
+
+def test_enforce_palette_originality_shifts_close_accent_and_ignores_neutrals() -> None:
+    spec = _spec("web", accent_ink="#111111")  # accent is #0B5D4E
+    neutral_refs = [
+        ExtractedStyles(url="https://example.com/1", colors_hex=["#FFFFFF", "#141413", "#F6F5F1", "#888888"])
+    ]
+    unchanged = enforce_palette_originality(spec, neutral_refs)
+    assert unchanged.palette.accent == "#0B5D4E"
+
+    clashing_refs = [
+        ExtractedStyles(url="https://example.com/2", colors_hex=["#FFFFFF", "#0F6252"])  # RGB distance ~6.4 < 28
+    ]
+    shifted = enforce_palette_originality(spec, clashing_refs)
+    assert shifted.palette.accent != "#0B5D4E"
+    assert contrast_ratio(shifted.palette.accent_ink, shifted.palette.accent) >= 4.5
+
+    bright_spec = _spec("web", accent_ink="#FFFFFF")  # accent is #FACC15 (fails AA with white ink)
+    bright_clashing = [ExtractedStyles(url="https://example.com/3", colors_hex=["#F9CC18"])]
+    bright_shifted = enforce_palette_originality(bright_spec, bright_clashing)
+    assert bright_shifted.palette.accent != "#FACC15"
+    assert contrast_ratio(bright_shifted.palette.accent_ink, bright_shifted.palette.accent) >= 4.5

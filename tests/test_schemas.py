@@ -14,6 +14,7 @@ from refcraft.schemas import (
     CritiqueResult,
     DesignSpec,
     ExtractedStyles,
+    ReferenceSourceNote,
     TypographySpec,
 )
 
@@ -268,3 +269,41 @@ def test_typography_line_height_validation() -> None:
             line_height=True,  # type: ignore[arg-type]
             letter_spacing_display="-0.02em",
         )
+
+
+def test_source_notes_and_clone_risk_fields_with_gemini_schema_compat() -> None:
+    from google.genai import _transformers
+
+    note = ReferenceSourceNote(
+        url="https://godly.website/example-studio",
+        dimension_borrowed="spacing_grid",
+        what_was_abstracted="12-column editorial rhythm with 80px section vertical breathing room.",
+        what_was_deliberately_changed="Replaced monochrome sans stack with serif display and warm stone ground.",
+    )
+    spec = _sample_design_spec().model_copy(update={"source_notes": [note]})
+    restored = DesignSpec.model_validate_json(spec.model_dump_json())
+    assert len(restored.source_notes) == 1
+    assert restored.source_notes[0].dimension_borrowed == "spacing_grid"
+
+    with pytest.raises(ValidationError):
+        ReferenceSourceNote(
+            url="https://example.com",
+            dimension_borrowed="hero_geometry",  # type: ignore[arg-type]
+            what_was_abstracted="x",
+            what_was_deliberately_changed="y",
+        )
+
+    critique = CritiqueResult(
+        score=8,
+        passed=True,
+        clone_risk_score=2,
+        clone_flags=["similar sticky subheader rhythm"],
+        summary="Original visual hierarchy.",
+    )
+    assert CritiqueResult.model_validate_json(critique.model_dump_json()) == critique
+
+    with pytest.raises(ValidationError):
+        CritiqueResult(score=8, passed=True, clone_risk_score=11, summary="Out of range")
+
+    assert _transformers.t_schema(None, DesignSpec) is not None
+    assert _transformers.t_schema(None, CritiqueResult) is not None

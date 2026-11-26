@@ -9,6 +9,7 @@ from refcraft.schemas import (
     CritiqueResult,
     DesignSpec,
     ExtractedStyles,
+    ReferenceSourceNote,
     TargetFormat,
     TypographySpec,
 )
@@ -26,6 +27,7 @@ __all__ = [
     "ExtractedStyles",
     "ColorPalette",
     "TypographySpec",
+    "ReferenceSourceNote",
     "DesignSpec",
     "CritiqueIssue",
     "CritiqueResult",

@@ -23,6 +23,7 @@ from refcraft.capture import capture_references
 from refcraft.mcp_server import run_http, run_stdio
 from refcraft.pipeline import inspect_niche_references, run_build_pipeline
 from refcraft.schemas import TargetFormat
+from refcraft.scroll_frames import extract_scroll_band
 
 app = typer.Typer(
     name="refcraft",
@@ -89,6 +90,21 @@ def build_command(
         "--include-adb",
         help="Opt in to capturing an attached Android device screen via adb for apk format.",
     ),
+    include_pinterest: bool = typer.Option(
+        True,
+        "--include-pinterest/--no-pinterest",
+        help="Allow Pinterest visual pin search and capture alongside editorial references.",
+    ),
+    scroll_video: list[str] | None = typer.Option(
+        None,
+        "--scroll-video",
+        help="Repeatable video clip (`clip.mp4` or `Label|Title|clip.mp4`, up to 4) for scroll-scrubbed canvas bands (web).",
+    ),
+    generate_flow_prompts: bool = typer.Option(
+        False,
+        "--generate-flow-prompts",
+        help="Write flow_prompts.md with tailored Google Flow (Veo) multi-band prompts alongside the build.",
+    ),
 ) -> None:
     """Research niche references, synthesize a DesignSpec, build output, and self-critique."""
     fmt = cast(TargetFormat, target_format.value)
@@ -104,6 +120,9 @@ def build_command(
                 max_rounds=max_rounds,
                 use_cache=not no_cache,
                 include_adb=include_adb,
+                include_pinterest=include_pinterest,
+                scroll_videos=scroll_video,
+                generate_flow_prompts_enabled=generate_flow_prompts,
             )
         )
     except Exception as exc:
@@ -115,33 +134,62 @@ def build_command(
     summary_table.add_column("Value")
 
     ref_urls = "\n".join(report.get("reference_urls", [])) or "None"
+    clone_risk = report.get("clone_risk_score", 0)
+    clone_flags = report.get("clone_flags") or []
+    originality_text = f"{clone_risk}/10" + (f" ({', '.join(clone_flags)})" if clone_flags else " (original)")
+
     summary_table.add_row("Format / Niche", f"{report['target_format']} | {report['niche']}")
     summary_table.add_row("Reference URLs", ref_urls)
     summary_table.add_row("Output Artifact", str(report["artifact_path"]))
     summary_table.add_row("DesignSpec JSON", str(report["design_spec_path"]))
+    if report.get("sources_path"):
+        summary_table.add_row("Sources Log", str(report["sources_path"]))
+    if report.get("flow_prompts_path"):
+        summary_table.add_row("Flow Prompts", str(report["flow_prompts_path"]))
+    if report.get("scroll_bands"):
+        summary_table.add_row("Scroll Bands", f"{len(report['scroll_bands'])} band(s)")
+    summary_table.add_row("Originality (Clone Risk)", originality_text)
     summary_table.add_row("Final Score", f"{report['final_score']}/10 (passed={report['passed']})")
 
     rounds_table = Table(title="Visual Self-Critique Rounds", show_header=True, header_style="bold")
     rounds_table.add_column("Round", justify="right")
     rounds_table.add_column("Score", justify="right")
+    rounds_table.add_column("Clone Risk", justify="right")
     rounds_table.add_column("Passed")
     rounds_table.add_column("Slop Flags / Fixes")
 
     for rnd in report.get("rounds", []):
         slop = ", ".join(rnd.get("slop_detected", []))
+        c_flags = ", ".join(f"clone:{f}" for f in (rnd.get("clone_flags") or []))
         fixes = "; ".join(
             f"[{issue['severity']}] {issue['area']}: {issue['exact_fix']}"
             for issue in rnd.get("issues", [])
         )
-        detail = " | ".join(part for part in (slop, fixes) if part) or "Clean"
+        detail = " | ".join(part for part in (slop, c_flags, fixes) if part) or "Clean"
         rounds_table.add_row(
             str(rnd["round"]),
             f"{rnd['score']}/10",
+            f"{rnd.get('clone_risk_score', 0)}/10",
             "YES" if rnd["passed"] else "NO",
             detail,
         )
 
     console.print(summary_table)
+    source_notes = report.get("source_notes") or []
+    if source_notes:
+        sources_table = Table(title="Reference Sources & Trait Decomposition", show_header=True, header_style="bold")
+        sources_table.add_column("URL")
+        sources_table.add_column("Dimension")
+        sources_table.add_column("Abstracted")
+        sources_table.add_column("Deliberately Changed")
+        for note in source_notes:
+            sources_table.add_row(
+                str(note.get("url", "")),
+                str(note.get("dimension_borrowed", "")),
+                str(note.get("what_was_abstracted", "")),
+                str(note.get("what_was_deliberately_changed", "")),
+            )
+        console.print(sources_table)
     console.print(rounds_table)
     if report.get("warning"):
         console.print(f"[yellow]Warning:[/yellow] {report['warning']}")
@@ -172,6 +220,11 @@ def inspect_refs_command(
         "--include-adb",
         help="Opt in to capturing an attached Android device screen via adb for apk format.",
     ),
+    include_pinterest: bool = typer.Option(
+        True,
+        "--include-pinterest/--no-pinterest",
+        help="Allow Pinterest visual pin search and capture alongside editorial references.",
+    ),
 ) -> None:
     """Capture niche references and print extracted design tokens plus synthesized DesignSpec."""
     fmt = cast(TargetFormat, target_format.value)
@@ -185,6 +238,7 @@ def inspect_refs_command(
                 custom_urls=custom_urls,
                 use_cache=not no_cache,
                 include_adb=include_adb,
+                include_pinterest=include_pinterest,
             )
         )
     except Exception as exc:
@@ -206,6 +260,20 @@ def inspect_refs_command(
         )
 
     console.print(refs_table)
+    if spec.source_notes:
+        notes_table = Table(title="Reference Trait Decomposition", show_header=True, header_style="bold")
+        notes_table.add_column("URL")
+        notes_table.add_column("Dimension")
+        notes_table.add_column("Abstracted")
+        notes_table.add_column("Deliberately Changed")
+        for note in spec.source_notes:
+            notes_table.add_row(
+                note.url,
+                note.dimension_borrowed,
+                note.what_was_abstracted,
+                note.what_was_deliberately_changed,
+            )
+        console.print(notes_table)
     console.print(Panel(spec.model_dump_json(indent=2), title="Synthesized DesignSpec", expand=False))
 
 
@@ -303,6 +371,52 @@ def pin_ref_command(
 
     console.print(f"[bold red]Unsupported source format:[/bold red] {raw}")
     raise typer.Exit(code=2)
+
+
+@app.command("slice-video")
+def slice_video_command(
+    video: Path = typer.Option(..., "--video", "-v", help="Source video clip (.mp4/.mov/.webm) to slice."),
+    out: Path = typer.Option(
+        Path("outputs/scroll_pack"),
+        "--out",
+        "-o",
+        help="Destination folder where frames/<band_id>/ and manifest.json will be written.",
+    ),
+    band_id: str = typer.Option("band_01", "--band-id", help="Slug identifier under frames/ for this band."),
+    label: str = typer.Option("01 / SIGNATURE MOTION", "--label", help="Eyebrow pill label for the stage header."),
+    title: str = typer.Option("", "--title", help="Headline for the bottom-left progress card (defaults to filename)."),
+    caption: str = typer.Option(
+        "Scroll through the sequence or toggle Auto Loop for continuous motion.",
+        "--caption",
+        help="Short caption displayed inside the progress card.",
+    ),
+    fps: int = typer.Option(16, "--fps", min=1, max=60, help="Frame rate sampled via FFmpeg."),
+    max_frames: int = typer.Option(96, "--max-frames", min=1, max=300, help="Maximum WebP frames per band."),
+    max_width: int = typer.Option(1280, "--max-width", min=128, max=3840, help="Maximum WebP frame width in pixels."),
+) -> None:
+    """Slice a Google Flow or MP4 clip into progressive WebP scroll frames and manifest.json."""
+    resolved_title = title.strip() or video.stem.replace("_", " ").replace("-", " ").strip().title() or "Sequence 01"
+    try:
+        manifest = extract_scroll_band(
+            video_path=video,
+            band_id=band_id,
+            label=label,
+            title=resolved_title,
+            caption=caption,
+            out_dir=out,
+            fps=fps,
+            max_frames=max_frames,
+            max_width=max_width,
+        )
+    except Exception as exc:
+        console.print(f"[bold red]RefCraft slice-video failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    manifest_path = out / "frames" / manifest["band_id"] / "manifest.json"
+    console.print(
+        f"Sliced [bold]{manifest['frame_count']}[/bold] WebP frame(s) ({manifest['width']}x{manifest['height']}) "
+        f"into {manifest_path}."
+    )
 
 
 __all__ = ["app"]

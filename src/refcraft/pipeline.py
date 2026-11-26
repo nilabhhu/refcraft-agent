@@ -12,12 +12,14 @@ from typing import Any
 from google import genai
 
 from refcraft.builders import build_apk, build_pdf, build_ppt, build_web
+from refcraft.builders.base import redact_sensitive_text
 from refcraft.cache import get_cache_dir, get_pinned_dir, load_cached_refs, load_pinned_refs, save_cached_refs, slugify
 from refcraft.capture import capture_local_apk_screen, capture_references
 from refcraft.config import PROJECT_ROOT, settings
 from refcraft.critic import critique_output, render_artifact_to_pngs
 from refcraft.quality_gate import run_deterministic_quality_gate
 from refcraft.schemas import CritiqueResult, DesignSpec, ExtractedStyles, TargetFormat
+from refcraft.scroll_frames import extract_scroll_band, generate_flow_prompts, parse_scroll_video_spec
 from refcraft.search import find_niche_references
 from refcraft.synthesizer import synthesize_design_spec
 
@@ -32,6 +34,67 @@ def _format_output_path(path: Path) -> str:
         return resolved.relative_to(root).as_posix()
     except ValueError:
         return resolved.as_posix()
+
+
+def _render_sources_markdown(
+    *,
+    niche: str,
+    target_format: TargetFormat,
+    reference_urls: list[str],
+    spec: DesignSpec,
+    critique: CritiqueResult,
+) -> str:
+    """Build a human-readable SOURCES.md transparency and originality audit report."""
+    lines = [
+        f"# RefCraft Sources & Originality Report",
+        "",
+        f"- **Target Format:** `{target_format}`",
+        f"- **Niche:** {redact_sensitive_text(niche)}",
+        f"- **Final Quality Score:** {critique.score}/10 (passed={critique.passed})",
+        f"- **Clone Risk Score:** {critique.clone_risk_score}/10",
+    ]
+    if critique.clone_flags:
+        lines.append(
+            "- **Clone Flags:** " + "; ".join(redact_sensitive_text(flag) for flag in critique.clone_flags)
+        )
+    else:
+        lines.append("- **Clone Flags:** None detected")
+
+    lines.extend(["", "## Reference Trait Decomposition", ""])
+
+    noted_urls: set[str] = set()
+    for idx, note in enumerate(spec.source_notes, start=1):
+        clean_url = redact_sensitive_text(note.url)
+        noted_urls.add(note.url)
+        lines.extend(
+            [
+                f"### {idx}. {clean_url}",
+                f"- **Dimension Borrowed:** `{note.dimension_borrowed}`",
+                f"- **What Was Abstracted:** {redact_sensitive_text(note.what_was_abstracted)}",
+                f"- **What Was Deliberately Changed:** {redact_sensitive_text(note.what_was_deliberately_changed)}",
+                "",
+            ]
+        )
+
+    remaining_urls = [url for url in reference_urls if url not in noted_urls]
+    if remaining_urls:
+        start_idx = len(spec.source_notes) + 1
+        for offset, url in enumerate(remaining_urls):
+            clean_url = redact_sensitive_text(url)
+            lines.extend(
+                [
+                    f"### {start_idx + offset}. {clean_url}",
+                    "- **Dimension Borrowed:** `layout_rhythm` (summary-level inspection)",
+                    "- **What Was Abstracted:** High-level structural pacing and density balance.",
+                    "- **What Was Deliberately Changed:** Typography pairing, hue-shifted accent palette, hero geometry, and copy.",
+                    "",
+                ]
+            )
+    elif not spec.source_notes:
+        lines.append("_No external reference URLs were used; design tokens were synthesized from first principles._")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def _default_run_dir(target_format: TargetFormat, niche: str) -> Path:
@@ -51,6 +114,7 @@ async def inspect_niche_references(
     custom_urls: list[str] | None = None,
     use_cache: bool = True,
     include_adb: bool = False,
+    include_pinterest: bool = True,
     out_dir: Path | None = None,
     client: genai.Client | None = None,
 ) -> tuple[list[ExtractedStyles], DesignSpec]:
@@ -73,6 +137,7 @@ async def inspect_niche_references(
             target_format=target_format,
             count=needed,
             custom_urls=custom_urls,
+            include_pinterest=include_pinterest,
         )
         urls = [hit["url"] for hit in search_hits]
         capture_dir = (
@@ -117,6 +182,9 @@ async def run_build_pipeline(
     max_rounds: int = 2,
     use_cache: bool = True,
     include_adb: bool = False,
+    include_pinterest: bool = True,
+    scroll_videos: list[str] | None = None,
+    generate_flow_prompts_enabled: bool = False,
     out_dir: Path | None = None,
     client: genai.Client | None = None,
 ) -> dict[str, Any]:
@@ -125,6 +193,10 @@ async def run_build_pipeline(
         raise ValueError(f"max_rounds must be >= 1, got {max_rounds}")
     if not user_prompt.strip():
         raise ValueError("user_prompt must be a non-empty string.")
+    if scroll_videos and len(scroll_videos) > 4:
+        raise ValueError(f"At most 4 scroll bands are supported per page, got {len(scroll_videos)}")
+    if scroll_videos and target_format != "web":
+        raise ValueError("--scroll-video is only supported when target_format is 'web'")
 
     run_dir = out_dir if out_dir is not None else _default_run_dir(target_format, niche)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -136,9 +208,44 @@ async def run_build_pipeline(
         custom_urls=custom_urls,
         use_cache=use_cache,
         include_adb=include_adb,
+        include_pinterest=include_pinterest,
         out_dir=run_dir,
         client=client,
     )
+
+    flow_prompts_path: Path | None = None
+    if generate_flow_prompts_enabled:
+        flow_prompts_path = await asyncio.to_thread(
+            generate_flow_prompts,
+            user_prompt,
+            spec,
+            run_dir,
+        )
+
+    scroll_bands: list[dict[str, Any]] = []
+    if target_format == "web" and scroll_videos:
+        for idx, raw_spec in enumerate(scroll_videos, start=1):
+            band_id, label, title, caption, media_path = parse_scroll_video_spec(raw_spec, idx)
+            if media_path.suffix.lower() == ".json":
+                manifest_data = json.loads(media_path.read_text(encoding="utf-8"))
+                manifest_data.setdefault("band_id", band_id)
+                manifest_data.setdefault("label", label)
+                manifest_data.setdefault("title", title)
+                manifest_data.setdefault("caption", caption)
+                if media_path.parent.parent.name == "frames":
+                    manifest_data["base_dir"] = str(media_path.parent.parent.parent)
+                scroll_bands.append(manifest_data)
+            else:
+                manifest = await asyncio.to_thread(
+                    extract_scroll_band,
+                    media_path,
+                    band_id,
+                    label,
+                    title,
+                    caption,
+                    run_dir,
+                )
+                scroll_bands.append(manifest)
 
     critique_feedback: CritiqueResult | None = None
     rounds_report: list[dict[str, Any]] = []
@@ -157,6 +264,7 @@ async def run_build_pipeline(
                     run_dir,
                     critique_feedback=critique_feedback,
                     client=client,
+                    scroll_bands=scroll_bands or None,
                 )
             elif target_format == "pdf":
                 candidate_artifact = await build_pdf(
@@ -214,6 +322,8 @@ async def run_build_pipeline(
                 "round": round_idx,
                 "score": critique.score,
                 "passed": critique.passed,
+                "clone_risk_score": critique.clone_risk_score,
+                "clone_flags": list(critique.clone_flags),
                 "slop_detected": list(critique.slop_detected),
                 "issues": [issue.model_dump() for issue in critique.issues],
                 "summary": critique.summary,
@@ -229,18 +339,46 @@ async def run_build_pipeline(
 
     design_spec_path = run_dir / "design_spec.json"
     reference_urls = [ref.url for ref in refs] or list(spec.reference_urls)
+    sources_path = run_dir / "SOURCES.md"
+    sources_path.write_text(
+        _render_sources_markdown(
+            niche=niche,
+            target_format=target_format,
+            reference_urls=reference_urls,
+            spec=spec,
+            critique=last_good_critique,
+        ),
+        encoding="utf-8",
+    )
 
     report: dict[str, Any] = {
         "niche": niche,
         "target_format": target_format,
         "artifact_path": _format_output_path(last_good_artifact),
         "design_spec_path": _format_output_path(design_spec_path),
+        "sources_path": _format_output_path(sources_path),
         "preview_pngs": [_format_output_path(p) for p in last_good_previews],
         "reference_urls": reference_urls,
+        "source_notes": [note.model_dump() for note in spec.source_notes],
         "rounds": rounds_report,
         "final_score": last_good_critique.score,
+        "clone_risk_score": last_good_critique.clone_risk_score,
+        "clone_flags": list(last_good_critique.clone_flags),
         "passed": last_good_critique.passed,
     }
+    if flow_prompts_path is not None:
+        report["flow_prompts_path"] = _format_output_path(flow_prompts_path)
+    if scroll_bands:
+        report["scroll_bands"] = [
+            {
+                "band_id": band["band_id"],
+                "label": band["label"],
+                "title": band["title"],
+                "caption": band.get("caption", ""),
+                "frame_count": len(band.get("frames", [])),
+            }
+            for band in scroll_bands
+        ]
     if refinement_warning:
         report["warning"] = refinement_warning
 

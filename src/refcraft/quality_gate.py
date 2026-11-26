@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import colorsys
 import logging
+import math
 from pathlib import Path
 import re
 
@@ -10,7 +12,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_p
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 
-from refcraft.schemas import ColorPalette, CritiqueIssue, DesignSpec, TargetFormat
+from refcraft.schemas import ColorPalette, CritiqueIssue, DesignSpec, ExtractedStyles, TargetFormat
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +63,70 @@ def contrast_ratio(hex_a: str, hex_b: str) -> float:
 
 def _best_ink_for_ground(ground_hex: str, light: str = "#FFFFFF", dark: str = "#111111") -> str:
     return light if contrast_ratio(light, ground_hex) >= contrast_ratio(dark, ground_hex) else dark
+
+
+def _is_non_neutral_rgb(rgb: tuple[int, int, int]) -> bool:
+    """Return True when an RGB color carries perceptible chromatic brand hue."""
+    r, g, b = rgb
+    if max(r, g, b) - min(r, g, b) < 18:
+        return False
+    _, lightness, saturation = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+    return saturation >= 0.12 and 0.08 <= lightness <= 0.94
+
+
+def _rgb_distance(rgb_a: tuple[int, int, int], rgb_b: tuple[int, int, int]) -> float:
+    """Compute Euclidean distance between two sRGB triples."""
+    return math.sqrt(
+        (rgb_a[0] - rgb_b[0]) ** 2
+        + (rgb_a[1] - rgb_b[1]) ** 2
+        + (rgb_a[2] - rgb_b[2]) ** 2
+    )
+
+
+def _shift_hue_hsl(hex_color: str, degrees: float = 30.0) -> str:
+    """Shift a hex color's hue by ``degrees`` in HSL space while keeping lightness and saturation."""
+    r, g, b = parse_hex_rgb(hex_color)
+    h, l, s = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+    shifted_h = (h + degrees / 360.0) % 1.0
+    nr, ng, nb = colorsys.hls_to_rgb(shifted_h, l, s)
+    return (
+        f"#{max(0, min(255, round(nr * 255))):02X}"
+        f"{max(0, min(255, round(ng * 255))):02X}"
+        f"{max(0, min(255, round(nb * 255))):02X}"
+    )
+
+
+def enforce_palette_originality(spec: DesignSpec, refs: list[ExtractedStyles]) -> DesignSpec:
+    """Shift accent hue +30 deg in HSL if it sits within RGB distance < 28 of any non-neutral reference color."""
+    if not refs:
+        return spec
+
+    try:
+        accent_rgb = parse_hex_rgb(spec.palette.accent)
+    except ValueError:
+        return spec
+
+    too_close = False
+    for ref in refs:
+        for raw_hex in ref.colors_hex:
+            try:
+                ref_rgb = parse_hex_rgb(raw_hex)
+            except ValueError:
+                continue
+            if not _is_non_neutral_rgb(ref_rgb):
+                continue
+            if _rgb_distance(accent_rgb, ref_rgb) < 28.0:
+                too_close = True
+                break
+        if too_close:
+            break
+
+    if not too_close:
+        return spec
+
+    shifted_accent = _shift_hue_hsl(spec.palette.accent, degrees=30.0)
+    updated = spec.model_copy(update={"palette": spec.palette.model_copy(update={"accent": shifted_accent})})
+    return auto_fix_palette_contrast(updated)
 
 
 def auto_fix_palette_contrast(spec: DesignSpec) -> DesignSpec:
@@ -356,6 +422,7 @@ __all__ = [
     "relative_luminance",
     "contrast_ratio",
     "auto_fix_palette_contrast",
+    "enforce_palette_originality",
     "audit_palette_contrast",
     "audit_html_slop",
     "audit_html_dom",

@@ -117,6 +117,23 @@ class TypographySpec(BaseModel):
     )
 
 
+class ReferenceSourceNote(BaseModel):
+    """Per-reference attribution and anti-cloning trait decomposition record."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    url: str = Field(description="Reference URL inspected during synthesis.")
+    dimension_borrowed: Literal[
+        "spacing_grid", "type_scale", "tonal_temperature", "layout_rhythm"
+    ] = Field(description="Single abstract structural dimension borrowed from this reference.")
+    what_was_abstracted: str = Field(
+        description="Abstract structural principle extracted without copying brand surfaces."
+    )
+    what_was_deliberately_changed: str = Field(
+        description="Visual elements deliberately altered for originality (fonts, colors, hero, copy)."
+    )
+
+
 class DesignSpec(BaseModel):
     """Synthesized design specification driving constrained format generation."""
 
@@ -127,6 +144,10 @@ class DesignSpec(BaseModel):
     reference_urls: list[str] = Field(
         default_factory=list,
         description="Real-world reference URLs that grounded this specification.",
+    )
+    source_notes: list[ReferenceSourceNote] = Field(
+        default_factory=list,
+        description="Per-reference trait decomposition explaining what was abstracted vs deliberately changed.",
     )
     palette: ColorPalette = Field(description="Semantic hex color tokens.")
     typography: TypographySpec = Field(description="Font pairing, scale, and spacing specification.")
@@ -175,6 +196,16 @@ class CritiqueResult(BaseModel):
         default_factory=list,
         description="Generic AI slop anti-patterns observed in the rendered artifact.",
     )
+    clone_risk_score: int = Field(
+        default=0,
+        ge=0,
+        le=10,
+        description="Visual clone risk from 0 (fully original) to 10 (obvious recognizable clone).",
+    )
+    clone_flags: list[str] = Field(
+        default_factory=list,
+        description="Specific derivative similarities flagged between output and reference screenshots.",
+    )
     issues: list[CritiqueIssue] = Field(
         default_factory=list,
         description="Actionable defects ordered by severity.",
@@ -187,6 +218,7 @@ __all__ = [
     "ExtractedStyles",
     "ColorPalette",
     "TypographySpec",
+    "ReferenceSourceNote",
     "DesignSpec",
     "CritiqueIssue",
     "CritiqueResult",

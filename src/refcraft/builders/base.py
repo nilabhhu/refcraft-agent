@@ -462,11 +462,13 @@ def format_critique_patch(critique: CritiqueResult | None) -> str:
 
     lines = [
         "PRIOR VISUAL CRITIQUE FEEDBACK (MUST FIX EVERY ITEM IN THIS PASS):",
-        f"- Score: {critique.score}/10 (passed={critique.passed})",
+        f"- Score: {critique.score}/10 (passed={critique.passed}, clone_risk={critique.clone_risk_score}/10)",
         f"- Summary: {critique.summary}",
     ]
     if critique.slop_detected:
         lines.append("- Slop patterns flagged: " + "; ".join(critique.slop_detected))
+    if critique.clone_flags:
+        lines.append("- Clone-risk similarities flagged: " + "; ".join(critique.clone_flags))
 
     for idx, issue in enumerate(critique.issues, start=1):
         lines.append(
