@@ -23,13 +23,16 @@ from refcraft.builders.base import redact_sensitive_text
 from refcraft.config import load_settings, settings
 from refcraft.pipeline import run_build_pipeline
 from refcraft.schemas import TargetFormat
+from refcraft.search import is_public_http_url
 
 BuildRunner = Callable[..., Awaitable[dict[str, Any]]]
 _SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$")
 _ARTIFACT_ORDER = (
     "index.html",
     "document.pdf",
+    "document.html",
     "deck.pptx",
+    "slides_preview.html",
     "report.json",
     "design_spec.json",
 )
@@ -149,7 +152,7 @@ def _check_bearer_token(request: Request, expected_token: str | None) -> JSONRes
 
 
 def _render_dashboard_html() -> str:
-    return """<!DOCTYPE html>
+    return r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -404,7 +407,12 @@ def _render_dashboard_html() -> str:
     padding: 8px;
   }
   .preview-card img {
-    width: 100%;
+    max-width: 100%;
+    max-height: 540px;
+    width: auto;
+    height: auto;
+    margin: 0 auto;
+    object-fit: contain;
     display: block;
     border: 1px solid var(--border);
     background: #FFFFFF;
@@ -489,8 +497,8 @@ def _render_dashboard_html() -> str:
   </section>
 </main>
 <script>
-const esc = (v) => String(v ?? "").replace(/[&<>\"']/g, (c) => ({
-  "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
 }[c]));
 
 let selectedRunId = null;
@@ -589,7 +597,17 @@ async function selectRun(runId) {
         ${issues ? `<ul class="issue-list">${issues}</ul>` : ""}
       </div>`;
     }).join("");
-    const refsHtml = (s.reference_urls || []).map((u) => `<li>${esc(u)}</li>`).join("");
+    const refsHtml = (s.reference_urls || []).map((u) => {
+      const safeStr = String(u || "");
+      const lower = safeStr.toLowerCase();
+      if (lower.startsWith("https://") || lower.startsWith("http://")) {
+        return `<li><a href="${esc(safeStr)}" target="_blank" rel="noopener noreferrer">${esc(safeStr)}</a></li>`;
+      }
+      return `<li>${esc(safeStr)}</li>`;
+    }).join("");
+    const warningBanner = report.warning
+      ? `<div class="job-banner" style="display:block;margin-bottom:12px;">${esc(report.warning)}</div>`
+      : "";
 
     panel.innerHTML = `
       <div class="detail-header">
@@ -599,6 +617,7 @@ async function selectRun(runId) {
         </div>
         <span class="score-badge ${s.passed ? "pass" : "warn"}">Final ${esc(s.final_score ?? "n/a")}/10</span>
       </div>
+      ${warningBanner}
       ${s.prompt ? `<p style="font-size:14px;margin:12px 0;">${esc(s.prompt)}</p>` : ""}
       <div class="swatches">${swatches}</div>
       <div class="artifact-bar">${artifacts || '<span class="empty">No artifacts found</span>'}</div>
@@ -809,8 +828,14 @@ def create_dashboard_app(
 
         raw_urls = payload.get("urls") or []
         urls = [str(u).strip() for u in raw_urls if str(u).strip()] if isinstance(raw_urls, list) else []
-        if urls and not settings.REFCRAFT_ALLOW_LOCAL_REFS:
-            urls = [u for u in urls if u.lower().startswith(("http://", "https://"))]
+        allow_local = bool(settings.REFCRAFT_ALLOW_LOCAL_REFS)
+        if urls and not allow_local:
+            for item in urls:
+                if not item.lower().startswith(("http://", "https://")) or not is_public_http_url(item):
+                    return JSONResponse(
+                        {"error": f"Blocked non-public or local reference target: {item}"},
+                        status_code=400,
+                    )
 
         job_id = uuid.uuid4().hex[:12]
         jobs[job_id] = {

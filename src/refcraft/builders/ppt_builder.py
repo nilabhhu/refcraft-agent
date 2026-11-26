@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html as html_lib
 from pathlib import Path
 from typing import Literal
 
@@ -15,12 +16,14 @@ from pptx.util import Inches, Pt
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from refcraft.builders.base import (
+    build_css_tokens,
     format_critique_patch,
     generate_content_with_retry,
     get_genai_client,
     primary_font_name,
     redact_sensitive_text,
     resolve_gemini_model,
+    strip_code_fences,
 )
 from refcraft.schemas import CritiqueResult, DesignSpec
 
@@ -316,11 +319,16 @@ def _build_ppt_prompt(
         "`cover`, `split_metrics`, `two_column`, `table`, `closing`.\n"
         "2. Slide 1 MUST use `cover`; final slide MUST use `closing`; vary the middle layouts across "
         "`split_metrics`, `two_column`, and `table`.\n"
-        "3. Enforce a strict density budget: max 40 words per slide, declarative action titles (insight first, "
-        "not generic labels like 'Overview' or 'Agenda'), concise bullets (<= 14 words each), and authentic "
+        "3. Every layout MUST populate its core fields cleanly so no card renders blank:\n"
+        "   - `cover`: action `title`, `subtitle`, and 2-3 key `metrics` highlights.\n"
+        "   - `split_metrics`: MUST populate BOTH 3-4 concise `bullets` AND 3-4 `metrics` pairs.\n"
+        "   - `two_column`: MUST populate 4-6 concise `bullets` (or bullets + metrics) balanced across columns.\n"
+        "   - `table`: MUST populate 3-5 rectangular `table_rows` where row 0 is column headers.\n"
+        "   - `closing`: decision-oriented `title`, `subtitle`, and 2-3 `bullets` as numbered next steps.\n"
+        "4. Enforce a strict density budget: max 45 words per slide, declarative action titles (insight first, "
+        "not generic labels like 'Overview' or 'Agenda'), concise bullets (<= 14 words each), and concrete "
         "domain metrics.\n"
-        "4. Format `metrics` items as `{\"label\": \"...\", \"value\": \"...\"}`.\n"
-        "5. For `table` slides, provide 3-5 rectangular rows in `table_rows` where row 0 is column headers.\n"
+        "5. Format `metrics` items as `{\"label\": \"...\", \"value\": \"...\"}`.\n"
         "6. Return valid JSON matching the DeckPlan schema."
         f"{critique_section}"
     )
@@ -528,13 +536,20 @@ def _render_deck_pptx(plan: DeckPlan, spec: DesignSpec, out_path: Path) -> Path:
                 color_rgb=accent_rgb,
                 bold=True,
             )
+            split_bullets = [b.strip() for b in item.bullets if b.strip()]
+            if not split_bullets:
+                if item.subtitle.strip():
+                    split_bullets.append(item.subtitle.strip())
+                for metric in item.metrics[:3]:
+                    m_val, m_lbl = _extract_metric_pair(metric)
+                    split_bullets.append(f"{m_lbl}: {m_val}")
             _add_bullets_block(
                 slide,
                 Inches(0.92),
                 Inches(2.6),
                 Inches(5.2),
                 Inches(3.9),
-                item.bullets,
+                split_bullets,
                 font_name=body_font,
                 ink_rgb=ink_rgb,
                 accent_rgb=accent_rgb,
@@ -722,6 +737,196 @@ def _render_deck_pptx(plan: DeckPlan, spec: DesignSpec, out_path: Path) -> Path:
     return out_path
 
 
+def _render_slides_preview_html(plan: DeckPlan, spec: DesignSpec, out_path: Path) -> Path:
+    """Emit a 1:1 1280x720 HTML/CSS slide mirror alongside deck.pptx for Playwright previewing."""
+    tokens_block = build_css_tokens(spec)
+    total_slides = len(plan.slides)
+    esc = html_lib.escape
+
+    slides_html: list[str] = []
+    for idx, item in enumerate(plan.slides, start=1):
+        footer = (
+            f'<footer class="slide-footer">'
+            f'<span>{esc(plan.deck_title)}</span>'
+            f'<span>{idx:02d} / {total_slides:02d}</span>'
+            f"</footer>"
+        )
+        if item.layout == "cover":
+            cover_cards = item.metrics[:3] if item.metrics else [
+                MetricItem(label="Focus", value=b) for b in item.bullets[:3]
+            ]
+            cards_html = "".join(
+                f'<div class="cover-card"><div class="kicker-muted">{esc(_extract_metric_pair(m)[1])}</div>'
+                f'<div class="cover-val">{esc(_extract_metric_pair(m)[0])}</div></div>'
+                for m in cover_cards
+            )
+            body = (
+                f'<div class="accent-bar"></div>'
+                f'<div class="kicker-accent">{esc(plan.deck_title.upper())}</div>'
+                f'<h1 class="cover-title">{esc(item.title)}</h1>'
+                f'<p class="cover-sub">{esc(item.subtitle)}</p>'
+                f'<div class="cover-grid">{cards_html}</div>'
+            )
+        elif item.layout == "closing":
+            steps = [b.strip() for b in item.bullets if b.strip()][:3]
+            steps_html = "".join(
+                f'<div class="step-card"><div class="kicker-accent">0{i}</div>'
+                f'<div class="step-text">{esc(s)}</div></div>'
+                for i, s in enumerate(steps, start=1)
+            )
+            body = (
+                f'<div class="closing-panel">'
+                f'<div class="closing-head"><div class="v-bar"></div><div>'
+                f'<div class="kicker-accent">NEXT STEPS &amp; DECISION</div>'
+                f'<h2 class="closing-title">{esc(item.title)}</h2>'
+                f'<p class="cover-sub">{esc(item.subtitle)}</p>'
+                f'</div></div>'
+                f'<div class="steps-grid">{steps_html}</div>'
+                f"</div>"
+            )
+        else:
+            header = (
+                f'<header class="slide-header">'
+                f'<h2 class="slide-title">{esc(item.title)}</h2>'
+                + (f'<p class="slide-sub">{esc(item.subtitle)}</p>' if item.subtitle else "")
+                + f'<div class="rule"></div></header>'
+            )
+            if item.layout == "split_metrics":
+                bullets = [b.strip() for b in item.bullets if b.strip()]
+                if not bullets:
+                    if item.subtitle.strip():
+                        bullets.append(item.subtitle.strip())
+                    for m in item.metrics[:3]:
+                        mv, ml = _extract_metric_pair(m)
+                        bullets.append(f"{ml}: {mv}")
+                bullets_li = "".join(f"<li>{esc(b)}</li>" for b in bullets[:6])
+                metrics = item.metrics[:4] or [MetricItem(label="Primary Metric", value="Verified")]
+                metrics_html = "".join(
+                    f'<div class="metric-row"><div class="metric-val">{esc(_extract_metric_pair(m)[0])}</div>'
+                    f'<div class="metric-lbl">{esc(_extract_metric_pair(m)[1])}</div></div>'
+                    for m in metrics
+                )
+                content = (
+                    f'<div class="split-body">'
+                    f'<div class="surface-card"><div class="kicker-accent">KEY INSIGHTS</div>'
+                    f'<ul class="bullets">{bullets_li}</ul></div>'
+                    f'<div class="metric-stack">{metrics_html}</div>'
+                    f"</div>"
+                )
+            elif item.layout == "two_column":
+                all_b = [b.strip() for b in item.bullets if b.strip()]
+                if item.metrics and all_b:
+                    left_b = all_b[:5]
+                    right_b = [f"{_extract_metric_pair(m)[1]}: {_extract_metric_pair(m)[0]}" for m in item.metrics[:5]]
+                else:
+                    mid = max(1, (len(all_b) + 1) // 2)
+                    left_b, right_b = all_b[:mid], all_b[mid:]
+                content = (
+                    f'<div class="two-col">'
+                    f'<div class="surface-card"><div class="kicker-accent">CORE ARCHITECTURE</div>'
+                    f'<ul class="bullets">{"".join(f"<li>{esc(b)}</li>" for b in left_b)}</ul></div>'
+                    f'<div class="surface-card alt"><div class="kicker-accent">OPERATIONAL IMPACT</div>'
+                    f'<ul class="bullets">{"".join(f"<li>{esc(b)}</li>" for b in right_b)}</ul></div>'
+                    f"</div>"
+                )
+            else:
+                rows = [r for r in item.table_rows if r][:7]
+                if rows:
+                    head_cells = "".join(f"<th>{esc(str(c))}</th>" for c in rows[0])
+                    body_rows = "".join(
+                        "<tr>" + "".join(f"<td>{esc(str(c))}</td>" for c in r) + "</tr>"
+                        for r in rows[1:]
+                    )
+                    content = (
+                        f'<table class="slide-table"><thead><tr>{head_cells}</tr></thead>'
+                        f"<tbody>{body_rows}</tbody></table>"
+                    )
+                else:
+                    bullets_li = "".join(f"<li>{esc(b.strip())}</li>" for b in item.bullets if b.strip())
+                    content = f'<div class="surface-card"><ul class="bullets">{bullets_li}</ul></div>'
+            body = header + content
+
+        slides_html.append(f'<section class="slide-stage" data-slide="{idx}">{body}{footer}</section>')
+
+    doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{esc(plan.deck_title)} — Slide Preview</title>
+{tokens_block}
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 24px;
+    background: #1C1B19;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 24px;
+    font-family: var(--font-body);
+  }}
+  .slide-stage {{
+    width: 1280px;
+    height: 720px;
+    flex: none;
+    position: relative;
+    background: var(--bg);
+    color: var(--ink);
+    padding: 50px 67px 62px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border: 1px solid var(--border);
+  }}
+  .accent-bar {{ width: 110px; height: 7px; background: var(--accent); margin: 42px 0 18px; }}
+  .kicker-accent {{ font-family: var(--font-mono); font-size: 13px; font-weight: 700; letter-spacing: 0.08em; color: var(--accent); }}
+  .kicker-muted {{ font-family: var(--font-mono); font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }}
+  .cover-title {{ font-family: var(--font-display); font-size: 52px; line-height: 1.08; margin: 16px 0 18px; max-width: 1050px; letter-spacing: var(--letter-spacing-display); }}
+  .cover-sub {{ font-size: 21px; color: var(--muted); margin: 0; max-width: 920px; line-height: 1.45; }}
+  .cover-grid {{ margin-top: auto; margin-bottom: 24px; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 22px; }}
+  .cover-card {{ background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); padding: 18px 20px; }}
+  .cover-val {{ font-family: var(--font-display); font-size: 22px; font-weight: 700; margin-top: 8px; }}
+  .slide-header {{ margin-bottom: 22px; }}
+  .slide-title {{ font-family: var(--font-display); font-size: 34px; line-height: 1.15; margin: 0 0 8px; letter-spacing: var(--letter-spacing-display); }}
+  .slide-sub {{ margin: 0 0 14px; font-size: 17px; color: var(--muted); }}
+  .rule {{ height: 1px; background: var(--border); width: 100%; }}
+  .split-body {{ flex: 1; display: grid; grid-template-columns: 540px 1fr; gap: 28px; min-height: 0; padding-bottom: 18px; }}
+  .two-col {{ flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 26px; min-height: 0; padding-bottom: 18px; }}
+  .surface-card {{ background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); padding: 22px 24px; }}
+  .surface-card.alt {{ background: var(--surface-alt); }}
+  .bullets {{ list-style: none; padding: 0; margin: 16px 0 0; display: flex; flex-direction: column; gap: 14px; font-size: 18px; line-height: 1.4; }}
+  .bullets li::before {{ content: "▪  "; color: var(--accent); font-weight: 700; }}
+  .metric-stack {{ display: flex; flex-direction: column; gap: 16px; justify-content: stretch; }}
+  .metric-row {{ flex: 1; background: var(--surface-alt); border: 1px solid var(--border); border-left: 8px solid var(--accent); border-radius: var(--radius-card); padding: 14px 24px; display: grid; grid-template-columns: 200px 1fr; align-items: center; gap: 18px; }}
+  .metric-val {{ font-family: var(--font-mono); font-size: 29px; font-weight: 700; color: var(--accent); }}
+  .metric-lbl {{ font-size: 17px; color: var(--ink); font-weight: 500; }}
+  .slide-table {{ width: 100%; border-collapse: collapse; font-size: 16px; }}
+  .slide-table th {{ background: var(--accent); color: var(--accent-ink); font-family: var(--font-mono); text-align: left; padding: 14px 16px; font-size: 14px; }}
+  .slide-table td {{ padding: 14px 16px; border-bottom: 1px solid var(--border); }}
+  .slide-table tbody tr:nth-child(odd) {{ background: var(--surface); }}
+  .slide-table tbody tr:nth-child(even) {{ background: var(--surface-alt); }}
+  .closing-panel {{ flex: 1; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); padding: 40px 44px; margin: 14px 0 22px; display: flex; flex-direction: column; justify-content: space-between; }}
+  .closing-head {{ display: flex; gap: 22px; align-items: stretch; }}
+  .v-bar {{ width: 8px; background: var(--accent); flex: none; }}
+  .closing-title {{ font-family: var(--font-display); font-size: 42px; margin: 10px 0 12px; line-height: 1.12; }}
+  .steps-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 20px; }}
+  .step-card {{ background: var(--surface-alt); border: 1px solid var(--border); border-radius: var(--radius-card); padding: 18px; }}
+  .step-text {{ margin-top: 8px; font-size: 16px; line-height: 1.4; }}
+  .slide-footer {{ position: absolute; left: 67px; right: 67px; bottom: 20px; display: flex; justify-content: space-between; font-family: var(--font-mono); font-size: 12px; color: var(--muted); }}
+</style>
+</head>
+<body>
+{"".join(slides_html)}
+</body>
+</html>
+"""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(doc, encoding="utf-8")
+    return out_path
+
+
 def build_ppt(
     user_prompt: str,
     spec: DesignSpec,
@@ -750,9 +955,11 @@ def build_ppt(
     if not raw_json or not str(raw_json).strip():
         raise ValueError("Gemini returned empty DeckPlan JSON during PPTX generation.")
 
-    plan = DeckPlan.model_validate_json(str(raw_json))
+    plan = DeckPlan.model_validate_json(strip_code_fences(str(raw_json)))
     out_path = out_dir / "deck.pptx"
-    return _render_deck_pptx(plan, spec, out_path)
+    rendered = _render_deck_pptx(plan, spec, out_path)
+    _render_slides_preview_html(plan, spec, out_dir / "slides_preview.html")
+    return rendered
 
 
 __all__ = [

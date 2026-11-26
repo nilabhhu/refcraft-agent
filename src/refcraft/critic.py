@@ -23,8 +23,9 @@ from refcraft.builders.base import (
     get_genai_client,
     redact_sensitive_text,
     resolve_gemini_model,
+    strip_code_fences,
 )
-from refcraft.cache import get_cache_dir
+from refcraft.cache import get_cache_dir, get_pinned_dir
 from refcraft.config import settings
 from refcraft.schemas import CritiqueResult, DesignSpec, ExtractedStyles, TargetFormat
 from refcraft.synthesizer import _prepare_image_part, _resolve_screenshot_path
@@ -95,7 +96,7 @@ def _render_ppt_wireframes(pptx_path: Path, preview_dir: Path) -> list[Path]:
 
             if fill_color:
                 draw.rectangle([x1, y1, x2, y2], fill=fill_color, outline=outline_color, width=1)
-            else:
+            elif not shape.has_text_frame:
                 draw.rectangle([x1, y1, x2, y2], outline=outline_color, width=1)
 
             text_lines: list[str] = []
@@ -127,6 +128,38 @@ def _render_ppt_wireframes(pptx_path: Path, preview_dir: Path) -> list[Path]:
         img.save(out_png)
         rendered.append(out_png)
 
+    return rendered
+
+
+async def _render_slides_html_previews(slides_html: Path, preview_dir: Path) -> list[Path]:
+    """Render 1280x720 .slide-stage elements from companion slides_preview.html via Playwright."""
+    rendered: list[Path] = []
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            context = await browser.new_context(viewport={"width": 1360, "height": 840}, device_scale_factor=1)
+            try:
+                page = await context.new_page()
+                uri = slides_html.resolve().as_uri()
+                try:
+                    await page.goto(uri, wait_until="networkidle", timeout=10000)
+                except PlaywrightTimeoutError:
+                    await page.goto(uri, wait_until="domcontentloaded", timeout=10000)
+                await page.evaluate(
+                    "() => Promise.race([document.fonts ? document.fonts.ready : Promise.resolve(), "
+                    "new Promise(r => setTimeout(r, 1500))])"
+                )
+                await page.wait_for_timeout(150)
+                locators = page.locator(".slide-stage")
+                count = min(await locators.count(), _MAX_PPT_SLIDES)
+                for idx in range(count):
+                    out_png = preview_dir / f"output_slide_{idx + 1}.png"
+                    await locators.nth(idx).screenshot(path=str(out_png), animations="disabled")
+                    rendered.append(out_png)
+            finally:
+                await context.close()
+        finally:
+            await browser.close()
     return rendered
 
 
@@ -228,11 +261,19 @@ async def render_artifact_to_pngs(
                         if rendered_slides:
                             return rendered_slides
             except Exception as exc:
-                logger.warning("LibreOffice PPTX preview conversion failed (%s); falling back to wireframes", exc)
+                logger.warning("LibreOffice PPTX preview conversion failed (%s); trying HTML slide mirror", exc)
+
+        slides_html = artifact_path.parent / "slides_preview.html"
+        if slides_html.is_file():
+            try:
+                html_slides = await _render_slides_html_previews(slides_html, preview_dir)
+                if html_slides:
+                    return html_slides
+            except Exception as exc:
+                logger.warning("HTML slide mirror preview failed (%s); falling back to Pillow renderer", exc)
         else:
             logger.info(
-                "LibreOffice (soffice) not found on PATH; generating Pillow wireframe slide previews. "
-                "Install LibreOffice for full fidelity via: winget install TheDocumentFoundation.LibreOffice"
+                "LibreOffice (soffice) not found and slides_preview.html absent; generating Pillow slide previews."
             )
         return _render_ppt_wireframes(artifact_path, preview_dir)
 
@@ -277,6 +318,7 @@ def critique_output(
     user_prompt: str,
     model: str | None = None,
     client: genai.Client | None = None,
+    deterministic_issues: list[Any] | None = None,
 ) -> CritiqueResult:
     """Critique rendered output previews against references and DesignSpec using Gemini."""
     if not output_pngs:
@@ -293,6 +335,7 @@ def critique_output(
         raise FileNotFoundError("None of the provided output_pngs exist on disk.")
 
     cache_entry_dir = get_cache_dir(spec.target_format, spec.niche)
+    pinned_entry_dir = get_pinned_dir(spec.target_format, spec.niche)
     ref_parts: list[types.Part] = []
     for ref in refs:
         if len(ref_parts) >= _MAX_CRITIQUE_IMAGES:
@@ -300,7 +343,9 @@ def critique_output(
         for raw_shot in ref.screenshot_paths:
             if len(ref_parts) >= _MAX_CRITIQUE_IMAGES:
                 break
-            resolved = _resolve_screenshot_path(raw_shot, None, cache_entry_dir)
+            resolved = _resolve_screenshot_path(raw_shot, None, cache_entry_dir) or _resolve_screenshot_path(
+                raw_shot, None, pinned_entry_dir
+            )
             if resolved is not None:
                 try:
                     ref_parts.append(_prepare_image_part(resolved))
@@ -327,11 +372,28 @@ def critique_output(
     if not raw_json or not str(raw_json).strip():
         raise ValueError("Gemini critic returned an empty response.")
 
-    result = CritiqueResult.model_validate_json(str(raw_json))
-    deterministic_passed = (result.score >= 8) and not any(
-        issue.severity == "high" for issue in result.issues
+    result = CritiqueResult.model_validate_json(strip_code_fences(str(raw_json)))
+    merged_issues = list(result.issues)
+    if deterministic_issues:
+        seen_keys = {(it.area.lower(), it.problem.lower()) for it in merged_issues}
+        for det in deterministic_issues:
+            key = (det.area.lower(), det.problem.lower())
+            if key not in seen_keys:
+                seen_keys.add(key)
+                merged_issues.append(det)
+
+    has_det_high = any(getattr(it, "severity", "") == "high" for it in (deterministic_issues or ()))
+    effective_score = min(result.score, 6) if has_det_high else result.score
+    deterministic_passed = (effective_score >= 8) and not any(
+        issue.severity == "high" for issue in merged_issues
     )
-    return result.model_copy(update={"passed": deterministic_passed})
+    return result.model_copy(
+        update={
+            "score": effective_score,
+            "issues": merged_issues,
+            "passed": deterministic_passed,
+        }
+    )
 
 
 __all__ = [

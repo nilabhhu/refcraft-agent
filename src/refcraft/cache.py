@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections import Counter
 import re
+import shutil
 import unicodedata
 from pathlib import Path
 
+from PIL import Image
 from pydantic import TypeAdapter, ValidationError
 
 from refcraft.config import PROJECT_ROOT, settings
@@ -119,9 +122,147 @@ def save_cached_refs(
     return refs_path
 
 
+def get_pinned_dir(
+    target_format: TargetFormat,
+    niche: str,
+    *,
+    cache_dir: Path | None = None,
+) -> Path:
+    """Return the deterministic pinned-reference directory ``CACHE_DIR / _pinned / target_format / slug``."""
+    base_dir = settings.resolve_dir(cache_dir if cache_dir is not None else settings.CACHE_DIR)
+    slug = slugify(niche, max_length=64, context=target_format)
+    if not _STRICT_SLUG_RE.fullmatch(slug) or len(slug) > 64:
+        raise ValueError(f"Generated invalid cache slug: {slug!r}")
+    return base_dir / "_pinned" / target_format / slug
+
+
+def _extract_png_hex_colors(image_path: Path, limit: int = 8) -> list[str]:
+    """Sample dominant hex colors from an image via Pillow without network access."""
+    try:
+        with Image.open(image_path) as img:
+            rgb = img.convert("RGB").resize((80, 80), Image.Resampling.BILINEAR)
+            quantized = rgb.quantize(colors=max(2, min(limit, 16)))
+            palette = quantized.getpalette() or []
+            pixel_data = (
+                quantized.get_flattened_data()
+                if hasattr(quantized, "get_flattened_data")
+                else quantized.getdata()
+            )
+            counts = Counter(pixel_data)
+            hexes: list[str] = []
+            for color_idx, _ in counts.most_common(limit):
+                base = color_idx * 3
+                if base + 2 < len(palette):
+                    r, g, b = palette[base], palette[base + 1], palette[base + 2]
+                    hx = f"#{r:02X}{g:02X}{b:02X}"
+                    if hx not in hexes:
+                        hexes.append(hx)
+            return hexes
+    except Exception:
+        return []
+
+
+def load_pinned_refs(
+    target_format: TargetFormat,
+    niche: str,
+    *,
+    cache_dir: Path | None = None,
+) -> list[ExtractedStyles]:
+    """Load user-pinned golden references for ``(target_format, niche)``."""
+    pinned_dir = get_pinned_dir(target_format, niche, cache_dir=cache_dir)
+    refs_path = pinned_dir / "refs.json"
+    if not refs_path.is_file():
+        return []
+    try:
+        refs = _REFS_LIST_ADAPTER.validate_json(refs_path.read_text(encoding="utf-8"))
+    except (OSError, ValidationError, ValueError) as exc:
+        logger.warning("Ignoring invalid pinned refs at %s: %s", refs_path, exc)
+        return []
+
+    valid: list[ExtractedStyles] = []
+    for ref in refs:
+        if all(_screenshot_exists(shot, pinned_dir) for shot in ref.screenshot_paths):
+            valid.append(ref)
+    return valid
+
+
+def save_pinned_refs(
+    target_format: TargetFormat,
+    niche: str,
+    refs: list[ExtractedStyles],
+    *,
+    cache_dir: Path | None = None,
+) -> Path:
+    """Persist user-pinned golden references cleanly without storing host user paths."""
+    pinned_dir = get_pinned_dir(target_format, niche, cache_dir=cache_dir)
+    pinned_dir.mkdir(parents=True, exist_ok=True)
+    refs_path = pinned_dir / "refs.json"
+    refs_path.write_bytes(_REFS_LIST_ADAPTER.dump_json(refs, indent=2))
+    return refs_path
+
+
+def clear_pinned_refs(
+    target_format: TargetFormat,
+    niche: str,
+    *,
+    cache_dir: Path | None = None,
+) -> bool:
+    """Remove all pinned golden references for ``(target_format, niche)``."""
+    pinned_dir = get_pinned_dir(target_format, niche, cache_dir=cache_dir)
+    if pinned_dir.exists():
+        shutil.rmtree(pinned_dir)
+        return True
+    return False
+
+
+def pin_image_reference(
+    target_format: TargetFormat,
+    niche: str,
+    image_path: Path,
+    *,
+    title: str = "",
+    cache_dir: Path | None = None,
+) -> ExtractedStyles:
+    """Copy a local reference screenshot into the golden bank and register its tokens."""
+    if not image_path.is_file():
+        raise FileNotFoundError(f"Reference image not found: {image_path}")
+
+    pinned_dir = get_pinned_dir(target_format, niche, cache_dir=cache_dir)
+    pinned_dir.mkdir(parents=True, exist_ok=True)
+    existing = load_pinned_refs(target_format, niche, cache_dir=cache_dir)
+    stem_slug = slugify(image_path.stem or "pinned", max_length=24, context="pin")
+    dest_name = f"pinned_{len(existing) + 1:02d}_{stem_slug}.png"
+    dest_path = pinned_dir / dest_name
+
+    with Image.open(image_path) as img:
+        rgb = img.convert("RGB")
+        rgb.save(dest_path, format="PNG")
+
+    resolved_root = PROJECT_ROOT.resolve()
+    try:
+        stored_shot = dest_path.resolve().relative_to(resolved_root).as_posix()
+    except ValueError:
+        stored_shot = dest_name
+
+    entry = ExtractedStyles(
+        url=f"pinned://{dest_name}",
+        title=title.strip() or image_path.stem,
+        screenshot_paths=[stored_shot],
+        colors_hex=_extract_png_hex_colors(dest_path, limit=8),
+        layout_summary=f"User-pinned {target_format} golden reference ({image_path.suffix.lstrip('.').lower()}).",
+    )
+    save_pinned_refs(target_format, niche, [*existing, entry], cache_dir=cache_dir)
+    return entry
+
+
 __all__ = [
     "slugify",
     "get_cache_dir",
+    "get_pinned_dir",
     "load_cached_refs",
     "save_cached_refs",
+    "load_pinned_refs",
+    "save_pinned_refs",
+    "clear_pinned_refs",
+    "pin_image_reference",
 ]

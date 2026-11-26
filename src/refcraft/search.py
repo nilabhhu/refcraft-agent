@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import re
+import socket
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
@@ -48,6 +50,41 @@ _BLOCKED_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 _LOCAL_REF_SUFFIXES = frozenset({".pdf", ".pptx"})
+_BLOCKED_LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
+
+
+def is_public_http_url(url: str) -> bool:
+    """Return True when an HTTP(S) URL points to a public non-loopback/non-private host."""
+    cleaned = _clean_http_url(url)
+    if cleaned is None:
+        return False
+
+    host = (urlparse(cleaned).hostname or "").lower().strip(".")
+    if not host or host == "localhost" or host.endswith(_BLOCKED_LOCAL_SUFFIXES):
+        return False
+
+    try:
+        addr = ipaddress.ip_address(host)
+        return addr.is_global
+    except ValueError:
+        pass
+
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return True
+    except Exception:
+        return False
+
+    for info in infos:
+        raw_ip = info[4][0].split("%", 1)[0]
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+            if not addr.is_global:
+                return False
+        except ValueError:
+            return False
+    return True
 
 
 def _normalize_domain(url: str) -> str:
@@ -87,10 +124,10 @@ def _clean_http_url(raw_url: str) -> str | None:
 
 
 def _is_filtered_reference(url: str, title: str = "") -> bool:
-    """Return True when a search result points to a login wall, Pinterest, YouTube, or noise."""
+    """Return True when a search result points to a login wall, internal IP, Pinterest, YouTube, or noise."""
     parsed = urlparse(url)
     host = _normalize_domain(url)
-    if not host or host == "localhost":
+    if not host or not is_public_http_url(url):
         return True
 
     if host in _BLOCKED_HOST_EXACT or host.endswith(".youtube.com") or ".pinterest." in host:
@@ -362,4 +399,5 @@ def find_niche_references(
 
 __all__ = [
     "find_niche_references",
+    "is_public_http_url",
 ]

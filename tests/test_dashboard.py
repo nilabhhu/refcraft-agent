@@ -150,3 +150,32 @@ def test_dashboard_token_and_non_loopback_guard(tmp_path: Path, monkeypatch) -> 
         assert client.get("/api/runs", headers={"Authorization": "Bearer wrong"}).status_code == 403
         assert client.get("/api/runs", headers={"Authorization": "Bearer secret-tok"}).status_code == 200
     assert list_runs(tmp_path) == []
+
+
+def test_dashboard_html_parses_with_zero_js_syntax_errors() -> None:
+    import asyncio
+    from playwright.async_api import async_playwright
+    from refcraft.dashboard import _render_dashboard_html
+
+    async def _check() -> None:
+        errors: list[str] = []
+        html = _render_dashboard_html()
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            try:
+                page = await browser.new_page()
+                page.on("pageerror", lambda exc: errors.append(str(exc)))
+                await page.route("https://refcraft.local/", lambda route: route.fulfill(content_type="text/html", body=html))
+                await page.route("https://refcraft.local/api/health", lambda route: route.fulfill(json={"status": "ok", "model": "gemini-4-hydrogen", "critic_model": "gemini-4-hydrogen"}))
+                await page.route("https://refcraft.local/api/runs", lambda route: route.fulfill(json={"runs": []}))
+                await page.goto("https://refcraft.local/", wait_until="domcontentloaded")
+                await page.wait_for_timeout(150)
+                pill = await page.locator("#modelPill").inner_text()
+                runs_txt = await page.locator("#runsList").inner_text()
+                assert "gemini-4-hydrogen" in pill
+                assert "No outputs recorded yet" in runs_txt
+                assert errors == []
+            finally:
+                await browser.close()
+
+    asyncio.run(_check())

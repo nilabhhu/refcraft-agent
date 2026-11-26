@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from enum import Enum
+from pathlib import Path
 from typing import cast
 
 import typer
@@ -11,6 +12,14 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from refcraft.cache import (
+    clear_pinned_refs,
+    get_pinned_dir,
+    load_pinned_refs,
+    pin_image_reference,
+    save_pinned_refs,
+)
+from refcraft.capture import capture_references
 from refcraft.mcp_server import run_http, run_stdio
 from refcraft.pipeline import inspect_niche_references, run_build_pipeline
 from refcraft.schemas import TargetFormat
@@ -134,6 +143,8 @@ def build_command(
 
     console.print(summary_table)
     console.print(rounds_table)
+    if report.get("warning"):
+        console.print(f"[yellow]Warning:[/yellow] {report['warning']}")
 
 
 @app.command("inspect-refs")
@@ -232,6 +243,66 @@ def ui_command(
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=2) from exc
+
+
+@app.command("pin-ref")
+def pin_ref_command(
+    target_format: FormatChoice = typer.Option(
+        ...,
+        "--format",
+        "-f",
+        help="Target artifact format [web|pdf|ppt|apk].",
+        case_sensitive=False,
+    ),
+    niche: str = typer.Option(..., "--niche", "-n", help="Niche identifier to associate with this golden reference."),
+    source: str | None = typer.Option(
+        None,
+        "--source",
+        "-s",
+        help="Local image (.png/.jpg/.webp), .pdf/.pptx path, or HTTP(S) URL to pin into the golden bank.",
+    ),
+    title: str = typer.Option("", "--title", help="Optional descriptive label for the pinned reference."),
+    clear: bool = typer.Option(False, "--clear", help="Clear all pinned references for this format and niche."),
+) -> None:
+    """Save or clear bot-proof golden reference screenshots/documents for reliable reuse."""
+    fmt = cast(TargetFormat, target_format.value)
+    if clear:
+        removed = clear_pinned_refs(fmt, niche)
+        console.print(
+            f"Cleared pinned references for ({fmt}, {niche!r})." if removed else "No pinned references found to clear."
+        )
+        return
+
+    if not source or not source.strip():
+        existing = load_pinned_refs(fmt, niche)
+        console.print(f"Found {len(existing)} pinned reference(s) for ({fmt}, {niche!r}).")
+        for idx, ref in enumerate(existing, start=1):
+            console.print(f"  {idx}. {ref.title or ref.url} ({', '.join(ref.screenshot_paths)})")
+        return
+
+    raw = source.strip()
+    lower = raw.lower()
+    if lower.startswith(("http://", "https://")) or Path(raw).suffix.lower() in {".pdf", ".pptx"}:
+        pinned_dir = get_pinned_dir(fmt, niche)
+        captured = asyncio.run(capture_references([raw], fmt, pinned_dir))
+        if not captured:
+            console.print(f"[bold red]Could not capture reference:[/bold red] {raw}")
+            raise typer.Exit(code=1)
+        existing = load_pinned_refs(fmt, niche)
+        seen = {r.url for r in existing}
+        merged = [*existing, *(r for r in captured if r.url not in seen)]
+        save_pinned_refs(fmt, niche, merged)
+        console.print(f"Pinned {len(captured)} reference(s) for ({fmt}, {niche!r}).")
+        return
+
+    img_path = Path(raw)
+    if img_path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+        entry = pin_image_reference(fmt, niche, img_path, title=title)
+        console.print(f"Pinned image reference {entry.url} ({len(entry.colors_hex)} colors sampled).")
+        return
+
+    console.print(f"[bold red]Unsupported source format:[/bold red] {raw}")
+    raise typer.Exit(code=2)
 
 
 __all__ = ["app"]

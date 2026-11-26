@@ -15,6 +15,7 @@ except ImportError:
 from refcraft.config import PROJECT_ROOT, settings
 from refcraft.pipeline import inspect_niche_references, run_build_pipeline
 from refcraft.schemas import TargetFormat
+from refcraft.search import is_public_http_url
 
 _VALID_FORMATS = ("web", "pdf", "ppt", "apk")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -38,7 +39,7 @@ def _allow_external_local_refs() -> bool:
 
 
 def _validate_mcp_urls(urls: list[str] | None) -> list[str] | None:
-    """Block arbitrary out-of-repo local file paths in MCP mode unless explicitly enabled."""
+    """Block internal SSRF URLs and out-of-repo local files in MCP mode unless enabled."""
     if not urls:
         return urls
     allow_external = _allow_external_local_refs()
@@ -50,6 +51,11 @@ def _validate_mcp_urls(urls: list[str] | None) -> list[str] | None:
             continue
         lower = item.lower()
         if lower.startswith(("http://", "https://")):
+            if not allow_external and not is_public_http_url(item):
+                raise ValueError(
+                    f"Non-public/loopback HTTP URL is blocked in MCP mode: {raw!r}. "
+                    "Set REFCRAFT_ALLOW_LOCAL_REFS=1 to allow local targets."
+                )
             continue
         if allow_external:
             continue

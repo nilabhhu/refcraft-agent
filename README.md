@@ -17,10 +17,10 @@ Instead of letting an LLM default to generic purple-to-cyan gradients, identical
 4. **Stage 4 — Token-Locked Format Builders (`src/refcraft/builders/`)**
    - `web_builder.py` → Self-contained `index.html` locked to injected `:root` CSS variables and Google Fonts.
    - `pdf_builder.py` → Print-calibrated `document.html` (`@page` A4 + `break-inside: avoid`) rendered to `document.pdf` via Playwright headless Chromium.
-   - `ppt_builder.py` → Structured `DeckPlan` JSON rendered into a 16:9 `deck.pptx` via `python-pptx` across 5 non-overlapping slide archetypes (`cover`, `split_metrics`, `two_column`, `table`, `closing`).
+   - `ppt_builder.py` → Structured `DeckPlan` JSON rendered into a 16:9 `deck.pptx` via `python-pptx` across 5 non-overlapping slide archetypes (`cover`, `split_metrics`, `two_column`, `table`, `closing`), paired with a 1:1 `slides_preview.html` Playwright mirror.
    - `apk_builder.py` → Jetpack Compose `apk_ui/Theme.kt` + `apk_ui/MainScreen.kt` paired with a `390x844` `apk_ui/preview.html` mirror.
-5. **Stage 5 — Visual Self-Critique Loop (`src/refcraft/critic.py`, `src/refcraft/pipeline.py`)**
-   Renders the generated artifact back into PNG previews (Chromium, PyMuPDF, LibreOffice/`pypdfium2`, or Pillow slide wireframes), audits it with `GEMINI_CRITIC_MODEL` against the reference captures and `DesignSpec`, enforces a deterministic quality gate (`score >= 8` and zero `high`-severity issues), and iterates up to `--max-rounds`.
+5. **Stage 5 — Deterministic Quality Gate + Visual Self-Critique (`src/refcraft/quality_gate.py`, `src/refcraft/critic.py`)**
+   Runs zero-token deterministic checks (WCAG AA contrast math, Chromium desktop/mobile horizontal overflow & slop copy checks, and `python-pptx` bounds/overlap inspection) alongside `GEMINI_CRITIC_MODEL` vision audits on rendered PNG previews (`1440x900`, `390x844`, A4 PDF pages, LibreOffice `soffice` or Playwright `slides_preview.html`), iterating up to `--max-rounds`.
 
 ---
 
@@ -47,7 +47,7 @@ python -m pip install --prefer-binary --default-timeout=120 -e .
 playwright install chromium
 ```
 
-> **Optional (for higher-fidelity PPTX slide renders):** Install LibreOffice so `soffice` is available on `PATH` (on Windows: `winget install TheDocumentFoundation.LibreOffice`). Without LibreOffice, RefCraft cleanly falls back to Pillow slide wireframe previews.
+> **Optional (for native LibreOffice PPTX conversion):** Install LibreOffice so `soffice` is available on `PATH` (on Windows: `winget install TheDocumentFoundation.LibreOffice`). When `soffice` is absent, RefCraft automatically uses its 1:1 Playwright `slides_preview.html` slide mirror for full-color `1280x720` previews (falling back to Pillow wireframes only when needed).
 
 ### 2. Configure Environment Variables
 
@@ -82,7 +82,7 @@ REFCRAFT_ALLOW_LOCAL_REFS=0
 
 - **Rate-Limit Resilience:** RefCraft uses `gemini-4-hydrogen` by default for Free Tier compatibility, automatically retries transient `429` / `503` Gemini responses with exponential backoff + jitter, and falls back to `GEMINI_MODEL` (`gemini-4-hydrogen`) if a custom `GEMINI_CRITIC_MODEL` (such as `gemini-4-argon`) hits Free Tier quota caps (`limit: 0` / `429`). You can also pass `--max-rounds 1`.
 - **Free Tier vs. Paid Tier Privacy:** Under Google's Gemini API *Unpaid Services* (Free Tier) terms, prompts, screenshots, and responses may be used to improve Google products and reviewed by human annotators; do not send confidential or proprietary data on an unpaid key. Linking a Cloud Billing account transitions usage to *Paid Services* data-governance terms.
-- **Built-in Input & Device Guards:** RefCraft scrubs accidental API keys, `Bearer` tokens, and user-home directory paths (`%USERPROFILE%`) before calling Gemini, keeps Android `adb` device capture strictly opt-in (`--include-adb`), blocks out-of-repo local file paths in MCP mode unless `REFCRAFT_ALLOW_LOCAL_REFS=1` is set, and requires `REFCRAFT_HTTP_TOKEN` whenever binding `serve-mcp` to a non-loopback host.
+- **Built-in Input, SSRF & Device Guards:** RefCraft scrubs accidental API keys, `Bearer` tokens, `?key=` query secrets, and user-home directory paths before calling Gemini, keeps Android `adb` device capture strictly opt-in (`--include-adb`), blocks loopback/private/link-local SSRF URLs and out-of-repo local file paths in MCP and Web UI modes unless `REFCRAFT_ALLOW_LOCAL_REFS=1` is set, and requires `REFCRAFT_HTTP_TOKEN` whenever binding `serve-mcp` or `ui` to a non-loopback host.
 
 ---
 
@@ -108,6 +108,9 @@ Run from inside `refcraft-agent/` using `.\.venv\Scripts\refcraft.exe` (or `refc
 
 # Pass custom reference URLs or local PDF/PPTX files and bypass cache
 .\.venv\Scripts\refcraft.exe build --format web --niche "custom studio" --prompt "Editorial portfolio" --urls "https://example.com" --max-rounds 1 --no-cache
+
+# Pin a bot-proof local reference screenshot (or URL / PDF / PPTX) for a niche
+.\.venv\Scripts\refcraft.exe pin-ref --format web --niche "minimalist developer SaaS" --source path\to\reference.png --title "Favorite SaaS ref"
 ```
 
 Outputs and `report.json` are saved under `./outputs/<timestamp>_<format>_<niche>/`.

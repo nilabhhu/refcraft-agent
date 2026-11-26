@@ -15,8 +15,9 @@ from google.genai import types
 from PIL import Image
 
 from refcraft.builders.base import generate_content_with_retry, redact_sensitive_text, strip_code_fences
-from refcraft.cache import get_cache_dir
+from refcraft.cache import get_cache_dir, get_pinned_dir
 from refcraft.config import PROJECT_ROOT, Settings, settings
+from refcraft.quality_gate import auto_fix_palette_contrast
 from refcraft.schemas import DesignSpec, ExtractedStyles, TargetFormat
 
 logger = logging.getLogger(__name__)
@@ -215,6 +216,7 @@ def _collect_image_parts(
 ) -> list[types.Part]:
     """Prepare up to 2 JPEG screenshot Parts per reference, capped at 6 total images."""
     cache_entry_dir = get_cache_dir(target_format, niche)
+    pinned_entry_dir = get_pinned_dir(target_format, niche)
     parts: list[types.Part] = []
 
     for ref in refs:
@@ -224,7 +226,9 @@ def _collect_image_parts(
         for raw_path in ref.screenshot_paths:
             if per_ref >= _MAX_IMAGES_PER_REF or len(parts) >= _MAX_TOTAL_IMAGES:
                 break
-            resolved = _resolve_screenshot_path(raw_path, out_dir, cache_entry_dir)
+            resolved = _resolve_screenshot_path(raw_path, out_dir, cache_entry_dir) or _resolve_screenshot_path(
+                raw_path, None, pinned_entry_dir
+            )
             if resolved is None:
                 logger.warning("Skipping missing reference screenshot during synthesis: %s", raw_path)
                 continue
@@ -292,6 +296,7 @@ def synthesize_design_spec(
         raise ValueError("Gemini returned an empty response while synthesizing DesignSpec.")
 
     spec = _normalize_design_spec_payload(str(raw_text))
+    spec = auto_fix_palette_contrast(spec)
     if not spec.reference_urls and refs:
         spec = spec.model_copy(update={"reference_urls": [ref.url for ref in refs]})
 

@@ -122,7 +122,7 @@ def build_apk(
     if not raw_json or not str(raw_json).strip():
         raise ValueError("Gemini returned empty ApkUiBundle JSON during APK UI generation.")
 
-    bundle = ApkUiBundle.model_validate_json(str(raw_json))
+    bundle = ApkUiBundle.model_validate_json(strip_code_fences(str(raw_json)))
 
     theme_code = strip_code_fences(bundle.theme_kt)
     screen_code = strip_code_fences(bundle.main_screen_kt)

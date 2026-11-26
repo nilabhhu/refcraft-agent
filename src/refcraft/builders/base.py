@@ -88,8 +88,11 @@ _GOOGLE_KEY_RE = re.compile(r"\bAI" + r"za[0-9A-Za-z_-]{20,}")
 _TAVILY_KEY_RE = re.compile(r"\btv" + r"ly-[0-9A-Za-z_-]+")
 _SK_KEY_RE = re.compile(r"\bsk" + r"-[0-9A-Za-z_-]{16,}")
 _BEARER_RE = re.compile(r"\bBearer\s+(?!\[REDACTED)[A-Za-z0-9._~+/-]{8,}=*")
-_WIN_USER_PATH_RE = re.compile(r"(?i)C:[\\/]+U" + r"sers[\\/]+[^\\/\s\"']+")
+_LOCAL_HOME_PATH_RE = re.compile(r"(?i)(?:[a-z]:[\\/]+u" + r"sers|/u" + r"sers|/home)[\\/]+[^\\/\s\"']+")
+_QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:api_?key|access_?token|token|key)=)([^&\s\"']+)")
 _RETRY_SECONDS_RE = re.compile(r"retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
+_RETRY_DELAY_FIELD_RE = re.compile(r"retryDelay[\"'\s:]+(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
+_EXHAUSTED_DAILY_MODELS: set[str] = set()
 
 
 def _read_setting(active_settings: Settings, key: str, default: str = "") -> str:
@@ -101,14 +104,15 @@ def _read_setting(active_settings: Settings, key: str, default: str = "") -> str
 
 
 def redact_sensitive_text(text: str) -> str:
-    """Scrub accidental API keys, Bearer tokens, and personal Windows user paths before LLM calls."""
+    """Scrub accidental API keys, Bearer tokens, URL secret params, and local user paths."""
     if not text:
         return text
     cleaned = _GOOGLE_KEY_RE.sub("[REDACTED_GOOGLE_KEY]", text)
     cleaned = _TAVILY_KEY_RE.sub("[REDACTED_TAVILY_KEY]", cleaned)
     cleaned = _SK_KEY_RE.sub("[REDACTED_API_KEY]", cleaned)
     cleaned = _BEARER_RE.sub("Bearer [REDACTED_TOKEN]", cleaned)
-    cleaned = _WIN_USER_PATH_RE.sub("[REDACTED_USER_PATH]", cleaned)
+    cleaned = _QUERY_SECRET_RE.sub(r"\1[REDACTED_SECRET]", cleaned)
+    cleaned = _LOCAL_HOME_PATH_RE.sub("[REDACTED_USER_PATH]", cleaned)
     return cleaned
 
 
@@ -156,10 +160,33 @@ def _extract_retry_delay(exc: Exception, attempt: int, base_delay: float) -> flo
     return min(60.0, base_delay * (2**attempt) + jitter)
 
 
-def _is_hard_zero_quota(exc: Exception) -> bool:
-    """Detect Free Tier zero-quota limits where sleeping/retrying the same model cannot succeed."""
+def _is_non_retryable_quota(exc: Exception) -> bool:
+    """Detect zero-quota or daily-exhausted limits where sleeping/retrying the same model fails."""
     msg = str(exc).lower()
-    return "limit: 0" in msg or "limit:0" in msg
+    if any(
+        token in msg
+        for token in (
+            "limit: 0",
+            "limit:0",
+            "generaterequestsperday",
+            "per day limit exceeded",
+        )
+    ):
+        return True
+    match = _RETRY_DELAY_FIELD_RE.search(str(exc))
+    if match:
+        try:
+            if float(match.group(1)) > 120.0:
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+def _is_daily_exhaustion(exc: Exception) -> bool:
+    """Detect per-day model exhaustion so subsequent calls skip directly to fallback models."""
+    msg = str(exc).lower()
+    return "generaterequestsperday" in msg or "per day limit exceeded" in msg
 
 
 def _call_model_with_retries(
@@ -178,7 +205,10 @@ def _call_model_with_retries(
             return client.models.generate_content(model=model, contents=contents, config=config)
         except Exception as exc:
             last_exc = exc
-            if _is_hard_zero_quota(exc):
+            if _is_daily_exhaustion(exc):
+                _EXHAUSTED_DAILY_MODELS.add(model.strip())
+                raise
+            if _is_non_retryable_quota(exc):
                 raise
             if not _is_retryable_gemini_error(exc) or attempt >= max_retries:
                 raise
@@ -208,7 +238,11 @@ def generate_content_with_retry(
     base_delay: float = 2.0,
 ) -> Any:
     """Call Gemini generate_content with exponential backoff and fallback models on quota/503/404."""
+    primary_clean = model.strip()
+    skip_primary = primary_clean in _EXHAUSTED_DAILY_MODELS
     try:
+        if skip_primary:
+            raise RuntimeError(f"429 RESOURCE_EXHAUSTED: {primary_clean} already exhausted daily quota.")
         return _call_model_with_retries(
             client,
             model=model,

@@ -12,10 +12,11 @@ from typing import Any
 from google import genai
 
 from refcraft.builders import build_apk, build_pdf, build_ppt, build_web
-from refcraft.cache import get_cache_dir, load_cached_refs, save_cached_refs, slugify
+from refcraft.cache import get_cache_dir, get_pinned_dir, load_cached_refs, load_pinned_refs, save_cached_refs, slugify
 from refcraft.capture import capture_local_apk_screen, capture_references
 from refcraft.config import PROJECT_ROOT, settings
 from refcraft.critic import critique_output, render_artifact_to_pngs
+from refcraft.quality_gate import run_deterministic_quality_gate
 from refcraft.schemas import CritiqueResult, DesignSpec, ExtractedStyles, TargetFormat
 from refcraft.search import find_niche_references
 from refcraft.synthesizer import synthesize_design_spec
@@ -54,16 +55,23 @@ async def inspect_niche_references(
     client: genai.Client | None = None,
 ) -> tuple[list[ExtractedStyles], DesignSpec]:
     """Run Stage 1-3 (Search, Capture/Cache, DesignSpec Synthesis) and return refs + spec."""
+    pinned_refs: list[ExtractedStyles] = [] if custom_urls else load_pinned_refs(target_format, niche)
     refs: list[ExtractedStyles] | None = None
-    if use_cache and not custom_urls:
-        refs = load_cached_refs(target_format, niche)
+    if len(pinned_refs) >= 3:
+        refs = pinned_refs[:3]
+    elif use_cache and not custom_urls:
+        cached = load_cached_refs(target_format, niche)
+        if cached:
+            seen_urls = {r.url for r in pinned_refs}
+            refs = [*pinned_refs, *(r for r in cached if r.url not in seen_urls)][:3]
 
     if refs is None:
+        needed = 3 if custom_urls else max(1, 3 - len(pinned_refs))
         search_hits = await asyncio.to_thread(
             find_niche_references,
             niche=niche,
             target_format=target_format,
-            count=3,
+            count=needed,
             custom_urls=custom_urls,
         )
         urls = [hit["url"] for hit in search_hits]
@@ -72,15 +80,21 @@ async def inspect_niche_references(
             if (custom_urls and out_dir is not None)
             else get_cache_dir(target_format, niche)
         )
-        refs = await capture_references(urls, target_format, capture_dir)
+        captured = await capture_references(urls, target_format, capture_dir)
 
         if target_format == "apk" and include_adb and not custom_urls:
             local_apk = await asyncio.to_thread(capture_local_apk_screen, capture_dir / "local_apk")
             if local_apk is not None:
-                refs.append(local_apk)
+                captured.append(local_apk)
 
-        if refs and not custom_urls:
-            save_cached_refs(target_format, niche, refs)
+        if captured and not custom_urls:
+            save_cached_refs(target_format, niche, captured)
+
+        if pinned_refs:
+            seen_urls = {r.url for r in pinned_refs}
+            refs = [*pinned_refs, *(r for r in captured if r.url not in seen_urls)][:3]
+        else:
+            refs = captured
 
     brief = user_prompt.strip() or f"Design a reference-grounded {target_format} experience for {niche}."
     spec = await asyncio.to_thread(
@@ -175,6 +189,7 @@ async def run_build_pipeline(
 
             preview_dir = run_dir / f"round_{round_idx}_previews"
             preview_pngs = await render_artifact_to_pngs(candidate_artifact, target_format, preview_dir)
+            det_issues = await run_deterministic_quality_gate(candidate_artifact, target_format, spec)
             critique = await asyncio.to_thread(
                 critique_output,
                 preview_pngs,
@@ -182,6 +197,7 @@ async def run_build_pipeline(
                 spec,
                 user_prompt,
                 client=client,
+                deterministic_issues=det_issues,
             )
         except Exception as exc:
             if round_idx > 1 and last_good_artifact is not None and last_good_critique is not None:
