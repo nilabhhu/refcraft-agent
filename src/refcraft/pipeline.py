@@ -14,8 +14,17 @@ from google import genai
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
 
 from refcraft.builders import build_apk, build_pdf, build_ppt, build_web
-from refcraft.builders.base import redact_sensitive_text
-from refcraft.cache import get_cache_dir, get_pinned_dir, load_cached_refs, load_pinned_refs, save_cached_refs, slugify
+from refcraft.builders.base import redact_sensitive_text, resolve_gemini_model
+from refcraft.cache import (
+    get_cache_dir,
+    get_pinned_dir,
+    load_cached_design_spec,
+    load_cached_refs,
+    load_pinned_refs,
+    save_cached_design_spec,
+    save_cached_refs,
+    slugify,
+)
 from refcraft.capture import capture_local_apk_screen, capture_references
 from refcraft.config import PROJECT_ROOT, settings
 from refcraft.critic import critique_output, render_artifact_to_pngs
@@ -127,6 +136,7 @@ async def inspect_niche_references(
     user_prompt: str = "",
     custom_urls: list[str] | None = None,
     use_cache: bool = True,
+    force_rebuild: bool = False,
     include_adb: bool = False,
     include_pinterest: bool = True,
     out_dir: Path | None = None,
@@ -175,6 +185,16 @@ async def inspect_niche_references(
         else:
             refs = captured
 
+    active_model = resolve_gemini_model()
+    ref_urls = [ref.url for ref in refs]
+    if use_cache and not custom_urls and not force_rebuild and refs:
+        cached_spec = load_cached_design_spec(target_format, niche, ref_urls, active_model)
+        if cached_spec is not None:
+            if out_dir is not None:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "design_spec.json").write_text(cached_spec.model_dump_json(indent=2), encoding="utf-8")
+            return refs, cached_spec
+
     brief = user_prompt.strip() or f"Design a reference-grounded {target_format} experience for {niche}."
     spec = await asyncio.to_thread(
         synthesize_design_spec,
@@ -183,8 +203,11 @@ async def inspect_niche_references(
         user_prompt=brief,
         refs=refs,
         out_dir=out_dir,
+        model=active_model,
         client=client,
     )
+    if not custom_urls and refs:
+        save_cached_design_spec(target_format, niche, ref_urls, active_model, spec)
     return refs, spec
 
 
@@ -247,6 +270,7 @@ async def run_build_pipeline(
     custom_urls: list[str] | None = None,
     max_rounds: int = 2,
     use_cache: bool = True,
+    force_rebuild: bool = False,
     include_adb: bool = False,
     include_pinterest: bool = True,
     scroll_videos: list[str] | None = None,
@@ -274,6 +298,7 @@ async def run_build_pipeline(
         user_prompt=user_prompt,
         custom_urls=custom_urls,
         use_cache=use_cache,
+        force_rebuild=force_rebuild,
         include_adb=include_adb,
         include_pinterest=include_pinterest,
         out_dir=run_dir,

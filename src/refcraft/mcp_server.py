@@ -114,6 +114,7 @@ async def refcraft_inspect_refs(
     niche: str,
     urls: list[str] | None = None,
     use_cache: bool = True,
+    force_rebuild: bool = False,
     include_pinterest: bool = True,
 ) -> dict[str, Any]:
     """Search, capture, and synthesize a reference-grounded DesignSpec for a target format and niche.
@@ -122,7 +123,8 @@ async def refcraft_inspect_refs(
         target_format: Output format ('web', 'pdf', 'ppt', or 'apk').
         niche: Domain or aesthetic niche to research (e.g. 'fintech analytics').
         urls: Optional list of custom reference URLs or in-repo PDF/PPTX paths.
-        use_cache: Reuse cached captured references when available.
+        use_cache: Reuse cached captured references and cached DesignSpec when available.
+        force_rebuild: Bypass cached DesignSpec JSON and re-synthesize via Gemini.
         include_pinterest: Allow Pinterest visual pin search/capture alongside editorial references.
     """
     fmt = _validate_format(target_format)
@@ -132,6 +134,7 @@ async def refcraft_inspect_refs(
         niche=niche,
         custom_urls=safe_urls,
         use_cache=use_cache,
+        force_rebuild=force_rebuild,
         include_adb=False,
         include_pinterest=include_pinterest,
     )
@@ -186,6 +189,7 @@ async def refcraft_build(
     urls: list[str] | None = None,
     max_rounds: int = 2,
     use_cache: bool = True,
+    force_rebuild: bool = False,
     include_pinterest: bool = True,
     scroll_videos: list[str] | None = None,
     plan_motion: bool = False,
@@ -199,7 +203,8 @@ async def refcraft_build(
         prompt: Specific product/content brief for generation.
         urls: Optional custom reference URLs or in-repo PDF/PPTX files.
         max_rounds: Maximum build + visual self-critique refinement rounds (default 2).
-        use_cache: Reuse cached niche references when available.
+        use_cache: Reuse cached niche references and cached DesignSpec when available.
+        force_rebuild: Bypass cached DesignSpec JSON and re-synthesize via Gemini.
         include_pinterest: Allow Pinterest visual pin search/capture alongside editorial references.
         scroll_videos: Optional list (1-4) of video clips (`clip.mp4`, `Label|Title|clip.mp4`, or `manifest.json`) for web scroll bands.
         plan_motion: Plan Google Flow video prompts + kinetic typography beats alongside the build.
@@ -215,6 +220,7 @@ async def refcraft_build(
         custom_urls=safe_urls,
         max_rounds=max_rounds,
         use_cache=use_cache,
+        force_rebuild=force_rebuild,
         include_adb=False,
         include_pinterest=include_pinterest,
         scroll_videos=safe_videos,

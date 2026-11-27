@@ -37,6 +37,7 @@ class Settings(BaseModel):
 
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-4-hydrogen"
+    GEMINI_FALLBACK_MODEL: str = "gemini-4-hydrogen,gemini-3.5-flash-lite"
     GEMINI_CRITIC_MODEL: str = "gemini-4-hydrogen"
     TAVILY_API_KEY: str = ""
     SERPER_API_KEY: str = ""
@@ -76,6 +77,9 @@ def load_settings(env_file: Path | None = None) -> Settings:
     return Settings(
         GEMINI_API_KEY=_read_env_value(env_source, "GEMINI_API_KEY", ""),
         GEMINI_MODEL=_read_env_value(env_source, "GEMINI_MODEL", "gemini-4-hydrogen"),
+        GEMINI_FALLBACK_MODEL=_read_env_value(
+            env_source, "GEMINI_FALLBACK_MODEL", "gemini-4-hydrogen,gemini-3.5-flash-lite"
+        ),
         GEMINI_CRITIC_MODEL=_read_env_value(env_source, "GEMINI_CRITIC_MODEL", "gemini-4-hydrogen"),
         TAVILY_API_KEY=_read_env_value(env_source, "TAVILY_API_KEY", ""),
         SERPER_API_KEY=_read_env_value(env_source, "SERPER_API_KEY", ""),

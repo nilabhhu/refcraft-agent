@@ -19,6 +19,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_p
 from pptx import Presentation
 
 from refcraft.builders.base import (
+    GEMINI_TIMEOUT_SECONDS,
     generate_content_with_retry,
     get_genai_client,
     redact_sensitive_text,
@@ -381,6 +382,7 @@ def critique_output(
             temperature=0.2,
         ),
         fallback_model=fallback if fallback != active_model else None,
+        timeout_seconds=GEMINI_TIMEOUT_SECONDS,
     )
 
     raw_json = getattr(response, "text", None)

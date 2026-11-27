@@ -14,7 +14,7 @@ from PIL import Image
 from pydantic import TypeAdapter, ValidationError
 
 from refcraft.config import PROJECT_ROOT, settings
-from refcraft.schemas import ExtractedStyles, TargetFormat
+from refcraft.schemas import DesignSpec, ExtractedStyles, TargetFormat
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +120,59 @@ def save_cached_refs(
     payload = _REFS_LIST_ADAPTER.dump_json(refs, indent=2)
     refs_path.write_bytes(payload)
     return refs_path
+
+
+def compute_design_spec_cache_key(
+    target_format: TargetFormat,
+    niche: str,
+    reference_urls: list[str],
+    model: str,
+) -> str:
+    """Build a deterministic hash key over ``(niche, format, reference_urls, model)``."""
+    canonical_urls = "|".join(u.strip() for u in reference_urls if u.strip())
+    raw_key = f"{target_format}|{niche.strip().lower()}|{canonical_urls}|{model.strip()}"
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:16]
+
+
+def load_cached_design_spec(
+    target_format: TargetFormat,
+    niche: str,
+    reference_urls: list[str],
+    model: str,
+    *,
+    cache_dir: Path | None = None,
+) -> DesignSpec | None:
+    """Load a cached DesignSpec matching ``(niche, format, reference_urls_hash, model)``."""
+    entry_dir = get_cache_dir(target_format, niche, cache_dir=cache_dir)
+    key = compute_design_spec_cache_key(target_format, niche, reference_urls, model)
+    keyed_path = entry_dir / f"design_spec.{key}.json"
+    if not keyed_path.is_file():
+        return None
+    try:
+        return DesignSpec.model_validate_json(keyed_path.read_text(encoding="utf-8"))
+    except (OSError, ValidationError, ValueError) as exc:
+        logger.warning("Ignoring invalid cached DesignSpec %s: %s", keyed_path.name, exc)
+        return None
+
+
+def save_cached_design_spec(
+    target_format: TargetFormat,
+    niche: str,
+    reference_urls: list[str],
+    model: str,
+    spec: DesignSpec,
+    *,
+    cache_dir: Path | None = None,
+) -> Path:
+    """Persist DesignSpec next to cached reference screenshots under its keyed filename."""
+    entry_dir = get_cache_dir(target_format, niche, cache_dir=cache_dir)
+    entry_dir.mkdir(parents=True, exist_ok=True)
+    key = compute_design_spec_cache_key(target_format, niche, reference_urls, model)
+    keyed_path = entry_dir / f"design_spec.{key}.json"
+    serialized = spec.model_dump_json(indent=2)
+    keyed_path.write_text(serialized, encoding="utf-8")
+    (entry_dir / "design_spec.json").write_text(serialized, encoding="utf-8")
+    return keyed_path
 
 
 def get_pinned_dir(
@@ -259,6 +312,9 @@ __all__ = [
     "slugify",
     "get_cache_dir",
     "get_pinned_dir",
+    "compute_design_spec_cache_key",
+    "load_cached_design_spec",
+    "save_cached_design_spec",
     "load_cached_refs",
     "save_cached_refs",
     "load_pinned_refs",

@@ -91,6 +91,11 @@ def build_command(
         "--no-cache",
         help="Bypass local reference cache and capture fresh references.",
     ),
+    force_rebuild: bool = typer.Option(
+        False,
+        "--force-rebuild",
+        help="Bypass cached DesignSpec JSON and re-synthesize via Gemini even when refs are cached.",
+    ),
     include_adb: bool = typer.Option(
         False,
         "--include-adb",
@@ -126,6 +131,7 @@ def build_command(
                 custom_urls=custom_urls,
                 max_rounds=max_rounds,
                 use_cache=not no_cache,
+                force_rebuild=force_rebuild,
                 include_adb=include_adb,
                 include_pinterest=include_pinterest,
                 scroll_videos=scroll_video,
@@ -224,6 +230,11 @@ def inspect_refs_command(
         "--no-cache",
         help="Bypass local reference cache and capture fresh references.",
     ),
+    force_rebuild: bool = typer.Option(
+        False,
+        "--force-rebuild",
+        help="Bypass cached DesignSpec JSON and re-synthesize via Gemini even when refs are cached.",
+    ),
     include_adb: bool = typer.Option(
         False,
         "--include-adb",
@@ -246,6 +257,7 @@ def inspect_refs_command(
                 niche=niche,
                 custom_urls=custom_urls,
                 use_cache=not no_cache,
+                force_rebuild=force_rebuild,
                 include_adb=include_adb,
                 include_pinterest=include_pinterest,
             )

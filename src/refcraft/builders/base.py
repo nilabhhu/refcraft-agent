@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import os
 import random
@@ -93,6 +94,8 @@ _QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:api_?key|access_?token|token|key)=)(
 _RETRY_SECONDS_RE = re.compile(r"retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
 _RETRY_DELAY_FIELD_RE = re.compile(r"retryDelay[\"'\s:]+(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
 _EXHAUSTED_DAILY_MODELS: set[str] = set()
+GEMINI_TIMEOUT_SECONDS: float = 45.0
+GEMINI_TIMEOUT_MS: int = 45000
 
 
 def _read_setting(active_settings: Settings, key: str, default: str = "") -> str:
@@ -116,10 +119,22 @@ def redact_sensitive_text(text: str) -> str:
     return cleaned
 
 
+def _summarize_error_line(exc: Exception, max_len: int = 140) -> str:
+    """Format an exception as a single concise redacted line safe for MCP stderr."""
+    single_line = " ".join(redact_sensitive_text(str(exc)).split())
+    if not single_line:
+        return type(exc).__name__
+    if len(single_line) <= max_len:
+        return single_line
+    return single_line[: max_len - 3].rstrip() + "..."
+
+
 def _is_retryable_gemini_error(exc: Exception) -> bool:
-    """Detect transient 429/quota or 503/unavailable responses from google-genai."""
+    """Detect transient 429/quota, 503/unavailable, or timeout errors from google-genai."""
+    if isinstance(exc, (TimeoutError, concurrent.futures.TimeoutError)):
+        return True
     code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-    if code in (429, 503, 502, 504):
+    if code in (429, 503, 502, 504, 408):
         return True
     msg = str(exc).lower()
     return any(
@@ -133,6 +148,8 @@ def _is_retryable_gemini_error(exc: Exception) -> bool:
             "unavailable",
             "overloaded",
             "temporarily unavailable",
+            "timed out",
+            "timeout",
         )
     )
 
@@ -189,6 +206,29 @@ def _is_daily_exhaustion(exc: Exception) -> bool:
     return "generaterequestsperday" in msg or "per day limit exceeded" in msg
 
 
+def _invoke_generate_with_timeout(
+    client: genai.Client,
+    *,
+    model: str,
+    contents: Any,
+    config: types.GenerateContentConfig,
+    timeout_seconds: float | None,
+) -> Any:
+    """Invoke client.models.generate_content with an explicit wall-clock timeout."""
+    if timeout_seconds is None or timeout_seconds <= 0:
+        return client.models.generate_content(model=model, contents=contents, config=config)
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(client.models.generate_content, model=model, contents=contents, config=config)
+    try:
+        return future.result(timeout=timeout_seconds)
+    except concurrent.futures.TimeoutError as exc:
+        future.cancel()
+        raise TimeoutError(f"Gemini request on {model} timed out after {timeout_seconds:.1f}s.") from exc
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
 def _call_model_with_retries(
     client: genai.Client,
     *,
@@ -197,12 +237,19 @@ def _call_model_with_retries(
     config: types.GenerateContentConfig,
     max_retries: int,
     base_delay: float,
+    timeout_seconds: float | None = GEMINI_TIMEOUT_SECONDS,
 ) -> Any:
-    """Invoke client.models.generate_content with bounded retries for transient 429/503 errors."""
+    """Invoke client.models.generate_content with bounded retries for transient 429/503/timeout errors."""
     last_exc: Exception | None = None
     for attempt in range(max_retries + 1):
         try:
-            return client.models.generate_content(model=model, contents=contents, config=config)
+            return _invoke_generate_with_timeout(
+                client,
+                model=model,
+                contents=contents,
+                config=config,
+                timeout_seconds=timeout_seconds,
+            )
         except Exception as exc:
             last_exc = exc
             if _is_daily_exhaustion(exc):
@@ -214,17 +261,39 @@ def _call_model_with_retries(
                 raise
             delay = _extract_retry_delay(exc, attempt, base_delay)
             logger.warning(
-                "Gemini call on %s hit transient limit (%s); retrying in %.2fs (%d/%d)",
+                "Gemini %s retry %d/%d in %.1fs: %s",
                 model,
-                exc,
-                delay,
                 attempt + 1,
                 max_retries,
+                delay,
+                _summarize_error_line(exc),
             )
             if delay > 0:
                 time.sleep(delay)
     assert last_exc is not None
     raise last_exc
+
+
+def resolve_fallback_models(
+    explicit_fallback: str | list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    """Resolve ordered Gemini fallback models from explicit arg, GEMINI_FALLBACK_MODEL env/settings, and defaults."""
+    candidates: list[str] = []
+    if isinstance(explicit_fallback, str):
+        candidates.extend(part.strip() for part in explicit_fallback.split(",") if part.strip())
+    elif explicit_fallback is not None:
+        candidates.extend(str(item).strip() for item in explicit_fallback if str(item).strip())
+
+    env_fallback = _read_setting(settings, "GEMINI_FALLBACK_MODEL", "")
+    if env_fallback:
+        candidates.extend(part.strip() for part in env_fallback.split(",") if part.strip())
+
+    candidates.extend(["gemini-4-hydrogen", "gemini-3.5-flash-lite"])
+    deduped: list[str] = []
+    for cand in candidates:
+        if cand and cand not in deduped:
+            deduped.append(cand)
+    return deduped
 
 
 def generate_content_with_retry(
@@ -236,8 +305,9 @@ def generate_content_with_retry(
     fallback_model: str | list[str] | tuple[str, ...] | None = None,
     max_retries: int = 3,
     base_delay: float = 2.0,
+    timeout_seconds: float | None = GEMINI_TIMEOUT_SECONDS,
 ) -> Any:
-    """Call Gemini generate_content with exponential backoff and fallback models on quota/503/404."""
+    """Call Gemini generate_content with exponential backoff, explicit timeout, and fallback models."""
     primary_clean = model.strip()
     skip_primary = primary_clean in _EXHAUSTED_DAILY_MODELS
     try:
@@ -250,6 +320,7 @@ def generate_content_with_retry(
             config=config,
             max_retries=max_retries,
             base_delay=base_delay,
+            timeout_seconds=timeout_seconds,
         )
     except Exception as exc:
         msg = str(exc).lower()
@@ -258,28 +329,16 @@ def generate_content_with_retry(
         if not can_fallback:
             raise
 
-        candidates: list[str] = []
-        if isinstance(fallback_model, str):
-            candidates.append(fallback_model.strip())
-        elif fallback_model is not None:
-            candidates.extend(str(item).strip() for item in fallback_model)
-        candidates.extend(["gemini-4-hydrogen", "gemini-3.5-flash-lite"])
-
-        deduped: list[str] = []
-        primary_clean = model.strip()
-        for cand in candidates:
-            if cand and cand != primary_clean and cand not in deduped:
-                deduped.append(cand)
-
+        deduped = [cand for cand in resolve_fallback_models(fallback_model) if cand != primary_clean]
         if not deduped:
             raise
 
         last_exc: Exception = exc
         for fb in deduped:
             logger.warning(
-                "Primary model %s failed (%s); falling back to %s",
+                "Gemini %s failed (%s); falling back to %s",
                 model,
-                last_exc,
+                _summarize_error_line(last_exc),
                 fb,
             )
             try:
@@ -290,6 +349,7 @@ def generate_content_with_retry(
                     config=config,
                     max_retries=max_retries,
                     base_delay=base_delay,
+                    timeout_seconds=timeout_seconds,
                 )
             except Exception as fb_exc:
                 last_exc = fb_exc
@@ -301,7 +361,7 @@ def generate_content_with_retry(
 
 
 def get_genai_client(client: genai.Client | None = None) -> genai.Client:
-    """Return the provided genai.Client or initialize one from GEMINI_API_KEY."""
+    """Return the provided genai.Client or initialize one from GEMINI_API_KEY with explicit timeout."""
     if client is not None:
         return client
 
@@ -311,7 +371,7 @@ def get_genai_client(client: genai.Client | None = None) -> genai.Client:
             "GEMINI_API_KEY is missing. Add GEMINI_API_KEY=<your-key> to .env "
             "or set the GEMINI_API_KEY environment variable."
         )
-    return genai.Client(api_key=api_key)
+    return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS))
 
 
 def resolve_gemini_model(model: str | None = None) -> str:
@@ -524,6 +584,7 @@ __all__ = [
     "redact_sensitive_text",
     "generate_content_with_retry",
     "get_genai_client",
+    "resolve_fallback_models",
     "resolve_gemini_model",
     "primary_font_name",
     "build_css_tokens",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
@@ -23,6 +24,7 @@ from PIL import Image
 from playwright.async_api import Browser, Page, TimeoutError as PlaywrightTimeoutError, async_playwright
 from pptx import Presentation
 
+from refcraft.builders.base import _summarize_error_line
 from refcraft.cache import slugify
 from refcraft.config import PROJECT_ROOT
 from refcraft.schemas import ExtractedStyles, TargetFormat
@@ -31,6 +33,7 @@ from refcraft.search import is_pinterest_url, is_public_http_url
 logger = logging.getLogger(__name__)
 
 MAX_FULLPAGE_HEIGHT = 4500
+PER_SITE_CAPTURE_TIMEOUT_SECONDS = 25.0
 _PDF_RENDER_DPI = 150
 _MAX_RENDERED_PAGES = 3
 
@@ -491,11 +494,11 @@ async def _capture_web_url(
     try:
         page: Page = await context.new_page()
         try:
-            await page.goto(url, wait_until="networkidle", timeout=15000)
+            await page.goto(url, wait_until="networkidle", timeout=10000)
         except PlaywrightTimeoutError:
             logger.warning("networkidle timed out for %s; falling back to domcontentloaded", url)
             if page.url == "about:blank":
-                await page.goto(url, wait_until="domcontentloaded", timeout=15000)
+                await page.goto(url, wait_until="domcontentloaded", timeout=8000)
             else:
                 await page.wait_for_load_state("domcontentloaded", timeout=5000)
             await page.wait_for_timeout(1000)
@@ -903,20 +906,26 @@ async def capture_references(
                 ref_dir = _make_ref_dir(out_dir, idx, item)
                 try:
                     if kind == "pinterest":
-                        extracted = await _capture_pinterest_pin(
-                            item,
-                            out_dir,
-                            ref_dir=ref_dir,
-                            http_client=http_client,
+                        extracted = await asyncio.wait_for(
+                            _capture_pinterest_pin(
+                                item,
+                                out_dir,
+                                ref_dir=ref_dir,
+                                http_client=http_client,
+                            ),
+                            timeout=PER_SITE_CAPTURE_TIMEOUT_SECONDS,
                         )
                         if extracted is not None:
                             results.append(extracted)
                     elif kind == "web":
                         assert browser is not None
-                        extracted = await _capture_web_url(browser, item, target_format, out_dir, ref_dir)
+                        extracted = await asyncio.wait_for(
+                            _capture_web_url(browser, item, target_format, out_dir, ref_dir),
+                            timeout=PER_SITE_CAPTURE_TIMEOUT_SECONDS,
+                        )
                         results.append(extracted)
                     elif kind == "pdf_url":
-                        resp = await http_client.get(item)
+                        resp = await asyncio.wait_for(http_client.get(item), timeout=PER_SITE_CAPTURE_TIMEOUT_SECONDS)
                         resp.raise_for_status()
                         if resp.content.startswith(b"%PDF-"):
                             pdf_path = ref_dir / "source.pdf"
@@ -925,13 +934,21 @@ async def capture_references(
                         else:
                             logger.info("URL %s did not return PDF bytes; falling back to Chromium capture", item)
                             if browser is not None:
-                                results.append(await _capture_web_url(browser, item, target_format, out_dir, ref_dir))
+                                results.append(
+                                    await asyncio.wait_for(
+                                        _capture_web_url(browser, item, target_format, out_dir, ref_dir),
+                                        timeout=PER_SITE_CAPTURE_TIMEOUT_SECONDS,
+                                    )
+                                )
                             else:
                                 async with async_playwright() as fallback_pw:
                                     fb_browser = await fallback_pw.chromium.launch(headless=True)
                                     try:
                                         results.append(
-                                            await _capture_web_url(fb_browser, item, target_format, out_dir, ref_dir)
+                                            await asyncio.wait_for(
+                                                _capture_web_url(fb_browser, item, target_format, out_dir, ref_dir),
+                                                timeout=PER_SITE_CAPTURE_TIMEOUT_SECONDS,
+                                            )
                                         )
                                     finally:
                                         await fb_browser.close()
@@ -947,8 +964,14 @@ async def capture_references(
                         results.append(_extract_pptx_styles(pptx_path, out_dir, ref_dir))
                     else:
                         logger.warning("Skipping unsupported reference target: %s", item)
+                except (asyncio.TimeoutError, TimeoutError):
+                    logger.warning(
+                        "Capture timed out after %.1fs for %s",
+                        PER_SITE_CAPTURE_TIMEOUT_SECONDS,
+                        item,
+                    )
                 except Exception as exc:
-                    logger.warning("Capture failed for %s: %s", item, exc)
+                    logger.warning("Capture failed for %s: %s", item, _summarize_error_line(exc))
     finally:
         if browser is not None:
             await browser.close()

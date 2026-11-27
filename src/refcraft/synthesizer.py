@@ -14,7 +14,15 @@ from google import genai
 from google.genai import types
 from PIL import Image
 
-from refcraft.builders.base import generate_content_with_retry, redact_sensitive_text, strip_code_fences
+from refcraft.builders.base import (
+    GEMINI_TIMEOUT_MS,
+    GEMINI_TIMEOUT_SECONDS,
+    _summarize_error_line,
+    generate_content_with_retry,
+    redact_sensitive_text,
+    resolve_gemini_model,
+    strip_code_fences,
+)
 from refcraft.cache import get_cache_dir, get_pinned_dir
 from refcraft.config import PROJECT_ROOT, Settings, settings
 from refcraft.quality_gate import auto_fix_palette_contrast, enforce_palette_originality
@@ -292,6 +300,7 @@ def synthesize_design_spec(
     out_dir: Path | None = None,
     model: str | None = None,
     client: genai.Client | None = None,
+    timeout_seconds: float | None = GEMINI_TIMEOUT_SECONDS,
 ) -> DesignSpec:
     """Synthesize a constrained DesignSpec JSON from reference tokens and screenshots via Gemini."""
     if not niche.strip():
@@ -299,7 +308,7 @@ def synthesize_design_spec(
     if not user_prompt.strip():
         raise ValueError("user_prompt must be a non-empty string.")
 
-    active_model = (model or _resolve_gemini_setting(settings, "GEMINI_MODEL", "gemini-4-hydrogen")).strip()
+    active_model = (model or _resolve_gemini_setting(settings, "GEMINI_MODEL", resolve_gemini_model())).strip()
 
     if client is None:
         api_key = _resolve_gemini_setting(settings, "GEMINI_API_KEY", "")
@@ -308,7 +317,7 @@ def synthesize_design_spec(
                 "GEMINI_API_KEY is missing. Add GEMINI_API_KEY=<your-key> to .env "
                 "or set the GEMINI_API_KEY environment variable before synthesizing a DesignSpec."
             )
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS))
 
     prompt_text = _build_synthesis_prompt(niche, target_format, user_prompt, refs)
     image_parts = _collect_image_parts(refs, out_dir, target_format, niche)
@@ -323,6 +332,7 @@ def synthesize_design_spec(
             response_schema=DesignSpec,
             temperature=0.3,
         ),
+        timeout_seconds=timeout_seconds,
     )
 
     raw_text = getattr(response, "text", None)
