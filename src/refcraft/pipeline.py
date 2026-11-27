@@ -10,11 +10,12 @@ from pathlib import Path
 from typing import Any
 
 from google import genai
+from PIL import Image
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
 
 from refcraft.builders import build_apk, build_pdf, build_ppt, build_web
-from refcraft.builders.base import redact_sensitive_text, resolve_gemini_model
+from refcraft.builders.base import _is_model_daily_exhausted, redact_sensitive_text, resolve_gemini_model
 from refcraft.cache import (
     get_cache_dir,
     get_pinned_dir,
@@ -30,9 +31,11 @@ from refcraft.config import PROJECT_ROOT, settings
 from refcraft.critic import critique_output, render_artifact_to_pngs
 from refcraft.quality_gate import (
     _DOM_BOX_SLOP_JS,
+    _WEB_TYPOGRAPHY_JS,
     _box_slop_issues_from_metrics,
     audit_html_slop,
     audit_palette_contrast,
+    audit_web_typography_metrics,
     run_deterministic_quality_gate,
 )
 from refcraft.schemas import CritiqueIssue, CritiqueResult, DesignSpec, ExtractedStyles, TargetFormat
@@ -120,6 +123,47 @@ def _render_sources_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
+# Scroll the whole page in steps so lazy images and scroll-triggered (whileInView /
+# IntersectionObserver) sections render before the full-page capture, then return to top.
+_AUTO_SCROLL_JS = """async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const step = Math.max(200, Math.floor(window.innerHeight * 0.8));
+    for (let i = 0; i < 60; i++) {
+        const before = window.scrollY;
+        window.scrollBy(0, step);
+        await sleep(140);
+        const atBottom = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2;
+        if (atBottom || window.scrollY === before) break;
+    }
+    await sleep(400);
+    window.scrollTo(0, 0);
+    await sleep(300);
+    return { pageHeight: document.documentElement.scrollHeight };
+}"""
+
+# Per-viewport slicing of the full-page capture for the critic: (base slice height, max slices).
+_AUDIT_SLICE_PLAN: dict[str, tuple[int, int]] = {"desktop": (1800, 8), "mobile": (1688, 10)}
+
+
+def _slice_fullpage_png(full_png: Path, out_dir: Path, label: str) -> list[Path]:
+    """Cut a full-page screenshot into top-to-bottom slices; grow slice height rather than drop content."""
+    base_height, max_slices = _AUDIT_SLICE_PLAN[label]
+    slices: list[Path] = []
+    with Image.open(full_png) as img:
+        width, height = img.size
+        slice_height = max(base_height, -(-height // max_slices))
+        top = 0
+        idx = 1
+        while top < height and idx <= max_slices:
+            bottom = min(height, top + slice_height)
+            slice_path = out_dir / f"{label}_section_{idx:02d}.png"
+            img.crop((0, top, width, bottom)).save(slice_path)
+            slices.append(slice_path)
+            top = bottom
+            idx += 1
+    return slices
+
+
 def _default_run_dir(target_format: TargetFormat, niche: str) -> Path:
     """Create a deterministic timestamped run directory under OUTPUT_DIR."""
     base_out = settings.resolve_dir(settings.OUTPUT_DIR)
@@ -187,15 +231,24 @@ async def inspect_niche_references(
 
     active_model = resolve_gemini_model()
     ref_urls = [ref.url for ref in refs]
+    brief = user_prompt.strip() or f"Design a reference-grounded {target_format} experience for {niche}."
+
     if use_cache and not custom_urls and not force_rebuild and refs:
-        cached_spec = load_cached_design_spec(target_format, niche, ref_urls, active_model)
-        if cached_spec is not None:
+        cached_spec = load_cached_design_spec(
+            target_format,
+            niche,
+            ref_urls,
+            active_model,
+            user_prompt=brief,
+        )
+        if cached_spec is not None and (
+            not cached_spec.is_fallback or _is_model_daily_exhausted(active_model)
+        ):
             if out_dir is not None:
                 out_dir.mkdir(parents=True, exist_ok=True)
                 (out_dir / "design_spec.json").write_text(cached_spec.model_dump_json(indent=2), encoding="utf-8")
             return refs, cached_spec
 
-    brief = user_prompt.strip() or f"Design a reference-grounded {target_format} experience for {niche}."
     spec = await asyncio.to_thread(
         synthesize_design_spec,
         niche=niche,
@@ -207,7 +260,25 @@ async def inspect_niche_references(
         client=client,
     )
     if not custom_urls and refs:
-        save_cached_design_spec(target_format, niche, ref_urls, active_model, spec)
+        actual_model = (spec.synthesized_by_model or active_model).strip()
+        primary_spec = spec.model_copy(update={"is_fallback": False}) if spec.is_fallback else spec
+        save_cached_design_spec(
+            target_format,
+            niche,
+            ref_urls,
+            actual_model,
+            primary_spec,
+            user_prompt=brief,
+        )
+        if spec.is_fallback and actual_model != active_model:
+            save_cached_design_spec(
+                target_format,
+                niche,
+                ref_urls,
+                active_model,
+                spec,
+                user_prompt=brief,
+            )
     return refs, spec
 
 
@@ -261,6 +332,42 @@ async def run_motion_plan_pipeline(
         "reference_urls": [ref.url for ref in refs] or list(spec.reference_urls),
         "motion_plan": motion_plan.model_dump(),
     }
+
+
+def _critique_rank(critique: CritiqueResult) -> tuple[int, int, int, int]:
+    """Compare critique rounds preferring passed -> higher score -> fewer high issues -> lower clone risk."""
+    high_count = sum(1 for issue in critique.issues if issue.severity == "high")
+    return (
+        1 if critique.passed else 0,
+        critique.score,
+        -high_count,
+        -critique.clone_risk_score,
+    )
+
+
+def _snapshot_artifact_files(artifact_path: Path, target_format: TargetFormat) -> dict[Path, bytes]:
+    """Capture artifact byte snapshots so a later lower-scoring round never overwrites the best round."""
+    files: list[Path] = []
+    if target_format == "web":
+        files.append(artifact_path)
+    elif target_format == "pdf":
+        files.extend([artifact_path, artifact_path.parent / "document.html"])
+    elif target_format == "ppt":
+        files.extend([artifact_path, artifact_path.parent / "slides_preview.html"])
+    elif target_format == "apk":
+        apk_dir = artifact_path.parent
+        if apk_dir.is_dir():
+            files.extend(p for p in apk_dir.iterdir() if p.is_file())
+        else:
+            files.append(artifact_path)
+    return {p: p.read_bytes() for p in files if p.is_file()}
+
+
+def _restore_artifact_files(snapshots: dict[Path, bytes]) -> None:
+    """Restore the best-scoring round's artifact bytes back onto disk."""
+    for file_path, payload in snapshots.items():
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_bytes(payload)
 
 
 async def run_build_pipeline(
@@ -357,9 +464,12 @@ async def run_build_pipeline(
 
     critique_feedback: CritiqueResult | None = None
     rounds_report: list[dict[str, Any]] = []
-    last_good_artifact: Path | None = None
-    last_good_previews: list[Path] = []
-    last_good_critique: CritiqueResult | None = None
+    best_round_idx = 0
+    best_artifact: Path | None = None
+    best_previews: list[Path] = []
+    best_critique: CritiqueResult | None = None
+    best_blobs: dict[Path, bytes] = {}
+    last_written_round = 0
     refinement_warning: str | None = None
 
     for round_idx in range(1, max_rounds + 1):
@@ -403,6 +513,7 @@ async def run_build_pipeline(
             else:
                 raise ValueError(f"Unsupported target_format: {target_format!r}")
 
+            last_written_round = round_idx
             preview_dir = run_dir / f"round_{round_idx}_previews"
             preview_pngs = await render_artifact_to_pngs(candidate_artifact, target_format, preview_dir)
             det_issues = await run_deterministic_quality_gate(candidate_artifact, target_format, spec)
@@ -416,15 +527,19 @@ async def run_build_pipeline(
                 deterministic_issues=det_issues,
             )
         except Exception as exc:
-            if round_idx > 1 and last_good_artifact is not None and last_good_critique is not None:
-                refinement_warning = f"Refinement round {round_idx} halted ({exc}); preserved round {round_idx - 1} output."
+            if round_idx > 1 and best_artifact is not None and best_critique is not None:
+                refinement_warning = f"Refinement round {round_idx} halted ({exc}); preserved round {best_round_idx} output."
                 logger.warning(refinement_warning)
                 break
             raise
 
-        last_good_artifact = candidate_artifact
-        last_good_previews = preview_pngs
-        last_good_critique = critique
+        if best_critique is None or _critique_rank(critique) > _critique_rank(best_critique):
+            best_round_idx = round_idx
+            best_artifact = candidate_artifact
+            best_previews = preview_pngs
+            best_critique = critique
+            best_blobs = _snapshot_artifact_files(candidate_artifact, target_format)
+
         rounds_report.append(
             {
                 "round": round_idx,
@@ -442,8 +557,12 @@ async def run_build_pipeline(
         if critique.passed:
             break
 
-    assert last_good_artifact is not None
-    assert last_good_critique is not None
+    assert best_artifact is not None
+    assert best_critique is not None
+    if best_blobs and last_written_round != best_round_idx:
+        _restore_artifact_files(best_blobs)
+    elif best_blobs and best_round_idx < len(rounds_report):
+        _restore_artifact_files(best_blobs)
 
     design_spec_path = run_dir / "design_spec.json"
     reference_urls = [ref.url for ref in refs] or list(spec.reference_urls)
@@ -454,7 +573,7 @@ async def run_build_pipeline(
             target_format=target_format,
             reference_urls=reference_urls,
             spec=spec,
-            critique=last_good_critique,
+            critique=best_critique,
         ),
         encoding="utf-8",
     )
@@ -462,17 +581,18 @@ async def run_build_pipeline(
     report: dict[str, Any] = {
         "niche": niche,
         "target_format": target_format,
-        "artifact_path": _format_output_path(last_good_artifact),
+        "artifact_path": _format_output_path(best_artifact),
         "design_spec_path": _format_output_path(design_spec_path),
         "sources_path": _format_output_path(sources_path),
-        "preview_pngs": [_format_output_path(p) for p in last_good_previews],
+        "preview_pngs": [_format_output_path(p) for p in best_previews],
         "reference_urls": reference_urls,
         "source_notes": [note.model_dump() for note in spec.source_notes],
+        "selected_round": best_round_idx,
         "rounds": rounds_report,
-        "final_score": last_good_critique.score,
-        "clone_risk_score": last_good_critique.clone_risk_score,
-        "clone_flags": list(last_good_critique.clone_flags),
-        "passed": last_good_critique.passed,
+        "final_score": best_critique.score,
+        "clone_risk_score": best_critique.clone_risk_score,
+        "clone_flags": list(best_critique.clone_flags),
+        "passed": best_critique.passed,
     }
     if motion_plan_path is not None:
         report["motion_plan_path"] = _format_output_path(motion_plan_path)
@@ -522,6 +642,7 @@ async def audit_live_site(
     det_issues: list[CritiqueIssue] = audit_palette_contrast(spec.palette)
     rendered_html = ""
     telemetry: dict[str, Any] = {}
+    section_slices: dict[str, list[Path]] = {"desktop": [], "mobile": []}
 
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=True)
@@ -601,9 +722,28 @@ async def audit_live_site(
 
                     if label == "desktop":
                         rendered_html = await page.content()
+                        typo_metrics = await page.evaluate(_WEB_TYPOGRAPHY_JS)
+                        if isinstance(typo_metrics, dict):
+                            vp_telemetry.update(typo_metrics)
+                            det_issues.extend(audit_web_typography_metrics(typo_metrics))
                         box_metrics = await page.evaluate(_DOM_BOX_SLOP_JS)
                         vp_telemetry.update(box_metrics)
                         det_issues.extend(_box_slop_issues_from_metrics(box_metrics))
+
+                    # Full-page pass: scroll everything into view, capture top-to-bottom, slice for the critic.
+                    full_png = resolved_out / f"{label}_full.png"
+                    try:
+                        scroll_info = await page.evaluate(_AUTO_SCROLL_JS)
+                        if isinstance(scroll_info, dict) and "pageHeight" in scroll_info:
+                            vp_telemetry["pageHeight"] = scroll_info["pageHeight"]
+                        await page.screenshot(path=str(full_png), full_page=True, animations="disabled")
+                        section_slices[label] = await asyncio.to_thread(
+                            _slice_fullpage_png, full_png, resolved_out, label
+                        )
+                    except Exception as exc:
+                        logger.warning("Full-page capture failed for %s (%s): %s", clean_url, label, exc)
+                        section_slices[label] = [shot_path]
+                    vp_telemetry["sectionSlices"] = len(section_slices[label])
 
                     telemetry[label] = vp_telemetry
                 finally:
@@ -621,14 +761,28 @@ async def audit_live_site(
             ref_url = spec.reference_urls[idx] if idx < len(spec.reference_urls) else f"ref://{png.name}"
             refs.append(ExtractedStyles(url=ref_url, title=png.stem, screenshot_paths=[png.resolve().as_posix()]))
 
+    desktop_slices = section_slices["desktop"] or [desktop_png]
+    mobile_slices = section_slices["mobile"] or [mobile_png]
+    critic_images = [*desktop_slices, *mobile_slices]
+    preview_context = (
+        f"The {len(critic_images)} output images cover the ENTIRE page, not just the first screen: images "
+        f"1-{len(desktop_slices)} are consecutive top-to-bottom slices of the 1440px desktop page, and images "
+        f"{len(desktop_slices) + 1}-{len(critic_images)} are consecutive top-to-bottom slices of the 390px mobile page. "
+        "Review every section you can see (navigation, hero, menu/catalog, about/story, hours/location, "
+        "reservations/CTA, footer, and anything else). Name the specific section in each issue's `area`, report "
+        "concrete defects per section (typography size/weight, spacing, alignment, contrast, empty space, copy "
+        "quality, mobile stacking), and base `score` on the whole page rather than the hero alone."
+    )
     critique = await asyncio.to_thread(
         critique_output,
-        [desktop_png, mobile_png],
+        critic_images,
         refs,
         spec,
         f"Live site audit for {clean_url} ({spec.niche})",
         client=client,
         deterministic_issues=det_issues,
+        max_output_images=len(critic_images),
+        preview_context=preview_context,
     )
 
     audit_report_path = resolved_out / "audit_report.json"
@@ -644,6 +798,7 @@ async def audit_live_site(
         "issues": [issue.model_dump() for issue in critique.issues],
         "summary": critique.summary,
         "screenshot_paths": [_format_output_path(desktop_png), _format_output_path(mobile_png)],
+        "critic_image_paths": [_format_output_path(p) for p in critic_images],
         "telemetry": telemetry,
     }
     audit_report_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

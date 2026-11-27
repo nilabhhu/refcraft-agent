@@ -88,9 +88,13 @@ def test_base_helpers_tokens_fences_and_critique(monkeypatch: pytest.MonkeyPatch
     spec = _sample_spec("web")
     tokens = build_css_tokens(spec)
 
-    assert "fonts.googleapis.com/css2?family=Instrument+Serif&display=swap" in tokens
-    assert "fonts.googleapis.com/css2?family=Plus+Jakarta+Sans&display=swap" in tokens
-    assert "fonts.googleapis.com/css2?family=JetBrains+Mono&display=swap" in tokens
+    assert "fonts.googleapis.com/css2?family=Instrument+Serif:wght@400;500;600;700&display=swap" in tokens
+    assert "fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" in tokens
+    assert "fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" in tokens
+    assert "h1 {" in tokens
+    assert "font-size: var(--h1-size);" in tokens
+    assert "h2 {" in tokens
+    assert "font-size: var(--h2-size);" in tokens
     for var in (
         "--bg: #F6F5F1;",
         "--surface: #FFFFFF;",

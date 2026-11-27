@@ -28,7 +28,7 @@ from refcraft.builders.base import _summarize_error_line
 from refcraft.cache import slugify
 from refcraft.config import PROJECT_ROOT
 from refcraft.schemas import ExtractedStyles, TargetFormat
-from refcraft.search import is_pinterest_url, is_public_http_url
+from refcraft.search import is_broken_title, is_non_html_or_search_url, is_pinterest_url, is_public_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -200,6 +200,7 @@ _DOM_EXTRACT_JS = """
         }
     }
 
+    const bodyText = (document.body ? (document.body.innerText || "") : "").trim();
     const docHeight = Math.max(document.documentElement.scrollHeight || 0, document.body ? document.body.scrollHeight : 0);
     const bodyChildren = document.body ? document.body.children.length : 0;
     const layout_summary = landmarkParts.length > 0
@@ -213,6 +214,8 @@ _DOM_EXTRACT_JS = """
         border_radii,
         spacing_notes: spacingNotes.slice(0, 6),
         layout_summary,
+        bodyTextLen: bodyText.length,
+        bodyTextSample: bodyText.slice(0, 300),
     };
 }
 """
@@ -220,7 +223,7 @@ _DOM_EXTRACT_JS = """
 _SUBSET_FONT_PREFIX_RE = re.compile(r"^[A-Z]{6}\+")
 _VALID_HEX_RE = re.compile(r"^#[0-9A-F]{6}$")
 _PINIMG_URL_RE = re.compile(
-    r"https://i\.pinimg\.com/(?:originals|1200x|736x|564x|[0-9]+x)/[^\s\"'<>\\]+",
+    r"https://i\.pinimg\.com/(?:originals|1200x|736x|564x|[0-9]+x)/[^\s\"'<>\\){}]+?\.(?:jpe?g|png|webp)(?=$|[\s\"'<>\\){},;])",
     re.IGNORECASE,
 )
 _PINTEREST_HEADERS = {
@@ -376,7 +379,8 @@ def _extract_pinterest_image_candidates(html: str, base_url: str) -> tuple[str, 
     deduped: list[str] = []
     seen: set[str] = set()
     for raw in raw_candidates:
-        resolved = urljoin(base_url, raw.strip())
+        cleaned = raw.strip().rstrip("\\)}\"'")
+        resolved = urljoin(base_url, cleaned)
         if resolved in seen:
             continue
         if not is_public_http_url(resolved):
@@ -469,6 +473,44 @@ def _make_ref_dir(out_dir: Path, index: int, label: str) -> Path:
     return ref_dir
 
 
+_BOT_BODY_RE = re.compile(
+    r"(?:just\s+a\s+moment|checking\s+your\s+browser|verify\s+you\s+are\s+human|"
+    r"enable\s+javascript\s+and\s+cookies|attention\s+required|403\s+forbidden|access\s+denied)",
+    re.IGNORECASE,
+)
+
+
+def is_broken_web_capture(
+    *,
+    url: str,
+    final_url: str,
+    status_code: int | None,
+    content_type: str,
+    title: str,
+    body_text_len: int,
+    body_text_sample: str,
+) -> str | None:
+    """Return a concise rejection reason when a captured web page is broken, blocked, non-HTML, or empty."""
+    if is_non_html_or_search_url(url) or is_non_html_or_search_url(final_url):
+        return "non-HTML path or search-results URL"
+    if status_code is not None and status_code >= 400:
+        return f"HTTP status {status_code}"
+    ct_lower = (content_type or "").lower()
+    if ct_lower and not any(tok in ct_lower for tok in ("text/html", "application/xhtml")):
+        return f"non-HTML content-type {ct_lower.split(';', 1)[0]}"
+    if is_broken_title(title):
+        return f"blocked or error title {title!r}"
+    if _BOT_BODY_RE.search(body_text_sample or ""):
+        return "bot/Cloudflare challenge page content"
+    if body_text_len < 40:
+        return f"near-empty capture ({body_text_len} chars)"
+    final_host = (urlparse(final_url or url).hostname or "").lower().removeprefix("www.")
+    title_clean = title.strip().lower().removeprefix("www.")
+    if body_text_len < 100 and final_host and title_clean == final_host:
+        return f"sparse bare-domain challenge shell ({body_text_len} chars)"
+    return None
+
+
 async def _capture_web_url(
     browser: Browser,
     url: str,
@@ -477,6 +519,10 @@ async def _capture_web_url(
     ref_dir: Path,
 ) -> ExtractedStyles:
     """Capture desktop/mobile viewport + capped fullpage PNGs and extract computed DOM styles."""
+    if is_non_html_or_search_url(url):
+        shutil.rmtree(ref_dir, ignore_errors=True)
+        raise ValueError(f"Rejected non-HTML or search-results reference URL: {url}")
+
     viewport = {"width": 390, "height": 844} if target_format == "apk" else {"width": 1440, "height": 900}
     user_agent = (
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
@@ -493,12 +539,13 @@ async def _capture_web_url(
     )
     try:
         page: Page = await context.new_page()
+        goto_response = None
         try:
-            await page.goto(url, wait_until="networkidle", timeout=10000)
+            goto_response = await page.goto(url, wait_until="networkidle", timeout=10000)
         except PlaywrightTimeoutError:
             logger.warning("networkidle timed out for %s; falling back to domcontentloaded", url)
             if page.url == "about:blank":
-                await page.goto(url, wait_until="domcontentloaded", timeout=8000)
+                goto_response = await page.goto(url, wait_until="domcontentloaded", timeout=8000)
             else:
                 await page.wait_for_load_state("domcontentloaded", timeout=5000)
             await page.wait_for_timeout(1000)
@@ -510,6 +557,23 @@ async def _capture_web_url(
         )
         await page.wait_for_timeout(250)
 
+        dom_data = await page.evaluate(_DOM_EXTRACT_JS)
+        status_code = goto_response.status if goto_response is not None else None
+        content_type = (goto_response.headers.get("content-type", "") if goto_response is not None else "")
+        page_title = str(dom_data.get("title") or "")
+        rejection = is_broken_web_capture(
+            url=url,
+            final_url=page.url or url,
+            status_code=status_code,
+            content_type=content_type,
+            title=page_title,
+            body_text_len=int(dom_data.get("bodyTextLen") or 0),
+            body_text_sample=str(dom_data.get("bodyTextSample") or ""),
+        )
+        if rejection is not None:
+            shutil.rmtree(ref_dir, ignore_errors=True)
+            raise ValueError(f"Rejected broken reference {url}: {rejection}")
+
         viewport_path = ref_dir / "viewport.png"
         fullpage_path = ref_dir / "fullpage.png"
 
@@ -520,8 +584,6 @@ async def _capture_web_url(
             if img.height > MAX_FULLPAGE_HEIGHT:
                 cropped = img.crop((0, 0, img.width, MAX_FULLPAGE_HEIGHT))
                 cropped.save(fullpage_path)
-
-        dom_data = await page.evaluate(_DOM_EXTRACT_JS)
 
         colors_hex = [
             c.upper()
@@ -538,7 +600,7 @@ async def _capture_web_url(
 
         return ExtractedStyles(
             url=url,
-            title=dom_data.get("title") or (urlparse(url).hostname or url),
+            title=page_title or (urlparse(url).hostname or url),
             screenshot_paths=screenshot_paths,
             fonts=[str(f) for f in dom_data.get("fonts", []) if f][:6],
             colors_hex=colors_hex,
@@ -902,76 +964,82 @@ async def capture_references(
             browser = await playwright_obj.chromium.launch(headless=True)
 
         async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as http_client:
-            for idx, item, kind in classified:
+            sem = asyncio.Semaphore(4)
+
+            async def _capture_one(idx: int, item: str, kind: str) -> ExtractedStyles | None:
                 ref_dir = _make_ref_dir(out_dir, idx, item)
-                try:
-                    if kind == "pinterest":
-                        extracted = await asyncio.wait_for(
-                            _capture_pinterest_pin(
-                                item,
-                                out_dir,
-                                ref_dir=ref_dir,
-                                http_client=http_client,
-                            ),
-                            timeout=PER_SITE_CAPTURE_TIMEOUT_SECONDS,
-                        )
-                        if extracted is not None:
-                            results.append(extracted)
-                    elif kind == "web":
-                        assert browser is not None
-                        extracted = await asyncio.wait_for(
-                            _capture_web_url(browser, item, target_format, out_dir, ref_dir),
-                            timeout=PER_SITE_CAPTURE_TIMEOUT_SECONDS,
-                        )
-                        results.append(extracted)
-                    elif kind == "pdf_url":
-                        resp = await asyncio.wait_for(http_client.get(item), timeout=PER_SITE_CAPTURE_TIMEOUT_SECONDS)
-                        resp.raise_for_status()
-                        if resp.content.startswith(b"%PDF-"):
-                            pdf_path = ref_dir / "source.pdf"
-                            pdf_path.write_bytes(resp.content)
-                            results.append(_extract_pdf_styles(pdf_path, item, out_dir, ref_dir))
-                        else:
+                async with sem:
+                    try:
+                        if kind == "pinterest":
+                            return await asyncio.wait_for(
+                                _capture_pinterest_pin(
+                                    item,
+                                    out_dir,
+                                    ref_dir=ref_dir,
+                                    http_client=http_client,
+                                ),
+                                timeout=PER_SITE_CAPTURE_TIMEOUT_SECONDS,
+                            )
+                        if kind == "web":
+                            assert browser is not None
+                            return await asyncio.wait_for(
+                                _capture_web_url(browser, item, target_format, out_dir, ref_dir),
+                                timeout=PER_SITE_CAPTURE_TIMEOUT_SECONDS,
+                            )
+                        if kind == "pdf_url":
+                            resp = await asyncio.wait_for(
+                                http_client.get(item),
+                                timeout=PER_SITE_CAPTURE_TIMEOUT_SECONDS,
+                            )
+                            resp.raise_for_status()
+                            if resp.content.startswith(b"%PDF-"):
+                                pdf_path = ref_dir / "source.pdf"
+                                pdf_path.write_bytes(resp.content)
+                                return _extract_pdf_styles(pdf_path, item, out_dir, ref_dir)
                             logger.info("URL %s did not return PDF bytes; falling back to Chromium capture", item)
                             if browser is not None:
-                                results.append(
-                                    await asyncio.wait_for(
-                                        _capture_web_url(browser, item, target_format, out_dir, ref_dir),
+                                return await asyncio.wait_for(
+                                    _capture_web_url(browser, item, target_format, out_dir, ref_dir),
+                                    timeout=PER_SITE_CAPTURE_TIMEOUT_SECONDS,
+                                )
+                            async with async_playwright() as fallback_pw:
+                                fb_browser = await fallback_pw.chromium.launch(headless=True)
+                                try:
+                                    return await asyncio.wait_for(
+                                        _capture_web_url(fb_browser, item, target_format, out_dir, ref_dir),
                                         timeout=PER_SITE_CAPTURE_TIMEOUT_SECONDS,
                                     )
-                                )
-                            else:
-                                async with async_playwright() as fallback_pw:
-                                    fb_browser = await fallback_pw.chromium.launch(headless=True)
-                                    try:
-                                        results.append(
-                                            await asyncio.wait_for(
-                                                _capture_web_url(fb_browser, item, target_format, out_dir, ref_dir),
-                                                timeout=PER_SITE_CAPTURE_TIMEOUT_SECONDS,
-                                            )
-                                        )
-                                    finally:
-                                        await fb_browser.close()
-                    elif kind == "pdf_file":
-                        pdf_path = Path(item)
-                        if not pdf_path.is_file():
-                            raise FileNotFoundError(f"Local PDF not found: {item}")
-                        results.append(_extract_pdf_styles(pdf_path, pdf_path.as_posix(), out_dir, ref_dir))
-                    elif kind == "pptx_file":
-                        pptx_path = Path(item)
-                        if not pptx_path.is_file():
-                            raise FileNotFoundError(f"Local PPTX not found: {item}")
-                        results.append(_extract_pptx_styles(pptx_path, out_dir, ref_dir))
-                    else:
+                                finally:
+                                    await fb_browser.close()
+                        if kind == "pdf_file":
+                            pdf_path = Path(item)
+                            if not pdf_path.is_file():
+                                raise FileNotFoundError(f"Local PDF not found: {item}")
+                            return _extract_pdf_styles(pdf_path, pdf_path.as_posix(), out_dir, ref_dir)
+                        if kind == "pptx_file":
+                            pptx_path = Path(item)
+                            if not pptx_path.is_file():
+                                raise FileNotFoundError(f"Local PPTX not found: {item}")
+                            return _extract_pptx_styles(pptx_path, out_dir, ref_dir)
                         logger.warning("Skipping unsupported reference target: %s", item)
-                except (asyncio.TimeoutError, TimeoutError):
-                    logger.warning(
-                        "Capture timed out after %.1fs for %s",
-                        PER_SITE_CAPTURE_TIMEOUT_SECONDS,
-                        item,
-                    )
-                except Exception as exc:
-                    logger.warning("Capture failed for %s: %s", item, _summarize_error_line(exc))
+                        return None
+                    except (asyncio.TimeoutError, TimeoutError):
+                        shutil.rmtree(ref_dir, ignore_errors=True)
+                        logger.warning(
+                            "Capture timed out after %.1fs for %s",
+                            PER_SITE_CAPTURE_TIMEOUT_SECONDS,
+                            item,
+                        )
+                        return None
+                    except Exception as exc:
+                        shutil.rmtree(ref_dir, ignore_errors=True)
+                        logger.warning("Capture failed for %s: %s", item, _summarize_error_line(exc))
+                        return None
+
+            ordered = await asyncio.gather(
+                *(_capture_one(idx, item, kind) for idx, item, kind in classified)
+            )
+            results = [item for item in ordered if item is not None]
     finally:
         if browser is not None:
             await browser.close()
@@ -984,5 +1052,6 @@ async def capture_references(
 __all__ = [
     "capture_references",
     "capture_local_apk_screen",
+    "is_broken_web_capture",
     "_capture_pinterest_pin",
 ]

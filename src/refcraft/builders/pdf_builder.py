@@ -34,7 +34,15 @@ _PAGE_RULE_CSS = """<style id="refcraft-pdf-page">
     background: var(--bg);
     color: var(--ink);
   }
-  .avoid-break, figure, table, tr, blockquote, .card, section > div {
+  section, main, table {
+    break-inside: auto;
+    page-break-inside: auto;
+  }
+  h1, h2, h3 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+  figure, tr, blockquote, .callout {
     break-inside: avoid;
     page-break-inside: avoid;
   }
@@ -97,7 +105,8 @@ def _build_pdf_prompt(
         "- Anti-Slop Rules:\n"
         f"{anti_slop_lines}\n\n"
         "EDITORIAL PRINT RULES:\n"
-        "1. Apply `break-inside: avoid` on every card, callout, figure, and table row so nothing slices across pages.\n"
+        "1. Apply `break-inside: avoid` ONLY to small atomic blocks (`tr`, `.callout`, `<figure>`), NEVER on full "
+        "`<section>`, `<main>`, `<table>`, or tall containers (which force empty gap pages).\n"
         "2. Do NOT render web navbars, hamburger menus, cookie banners, or fake external image URLs.\n"
         "3. Use crisp inline SVG diagrams or structured tables with repeating `<thead>` headers and authentic domain copy.\n"
         "4. Output ONLY complete valid HTML starting with `<!DOCTYPE html>` and no markdown fences."

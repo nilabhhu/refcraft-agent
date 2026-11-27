@@ -170,6 +170,14 @@ class DesignSpec(BaseModel):
         default="",
         description="Rationale linking extracted reference tokens to final spec decisions.",
     )
+    synthesized_by_model: str = Field(
+        default="",
+        description="Model identifier that actually synthesized this specification.",
+    )
+    is_fallback: bool = Field(
+        default=False,
+        description="True when synthesized via a fallback model while primary model quota was unavailable.",
+    )
 
 
 class CritiqueIssue(BaseModel):

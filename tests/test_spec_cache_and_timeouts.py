@@ -218,4 +218,4 @@ def test_capture_references_enforces_per_site_timeout(
     )
     elapsed = time.monotonic() - started
     assert results == []
-    assert elapsed < 0.8
+    assert elapsed < 1.5

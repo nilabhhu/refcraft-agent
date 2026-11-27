@@ -18,6 +18,7 @@ from refcraft.builders.base import (
     format_critique_patch,
     generate_content_with_retry,
     get_genai_client,
+    is_hospitality_niche,
     redact_sensitive_text,
     resolve_gemini_model,
     strip_code_fences,
@@ -849,6 +850,22 @@ def _build_web_prompt(
     critique_section = f"\n\n{critique_patch}" if critique_patch else ""
 
     safe_prompt = redact_sensitive_text(user_prompt.strip())
+    is_hospitality = is_hospitality_niche(spec.niche, safe_prompt)
+    secondary_filter_examples = "dietary, sort, tags" if is_hospitality else "sort, tags, attributes"
+    item_kind_examples = "catalog item, menu dish, or listing" if is_hospitality else "catalog item, entry, or feature row"
+    metric_label = "price/metric" if is_hospitality else "metric/value"
+    focal_examples = (
+        "Featured Tasting Highlight or Order Summary"
+        if is_hospitality
+        else "Featured Case Study or Summary Highlight"
+    )
+    banned_copy_examples = (
+        "'Artisan X, Y glaze, spiced Z.', cliché buzzwords ('Artisan', 'Curated', 'Crafted', 'Elevated', '& Ember'), "
+        "database-style section codes ('Menu Table 07')"
+        if is_hospitality
+        else "'Fast sync, clean UI, smart AI.', cliché buzzwords ('Next-gen', 'Seamless', 'Curated', 'Elevated'), "
+        "database-style section codes ('Section Table 07')"
+    )
 
     return (
         "You are an expert design engineer building a self-contained single-file `index.html` web artifact.\n"
@@ -865,6 +882,8 @@ def _build_web_prompt(
         f"- Section H2 size: {spec.typography.h2_size}\n"
         f"- Body font: {spec.typography.body_font} (size={spec.typography.body_size}, line-height={spec.typography.line_height})\n"
         f"- Mono font: {spec.typography.mono_font} (for tabular numbers, badges, metadata, metrics)\n"
+        "- Tailwind typography sizing rule: ALWAYS size display headings with `text-[length:var(--h1-size)]` and "
+        "`text-[length:var(--h2-size)]` (NEVER write `text-[var(--h1-size)]`, which Tailwind treats as a text color).\n"
         f"- Surface palette: bg={spec.palette.bg}, surface={spec.palette.surface}, surface_alt={spec.palette.surface_alt}, "
         f"ink={spec.palette.ink}, muted={spec.palette.muted}, accent={spec.palette.accent}, accent_ink={spec.palette.accent_ink}, border={spec.palette.border}\n"
         f"- Card radius: {spec.border_radius_card}; elevation style: {spec.shadow_style}\n"
@@ -874,15 +893,15 @@ def _build_web_prompt(
         f"{anti_slop_lines}\n\n"
         "DOMAIN-NATIVE ANTI-BOXY LAYOUT DIRECTIVES (CRITICAL — ELIMINATE CRUD TEMPLATE SLOP):\n"
         "- Category & Filter Controls: Render a SINGLE horizontal borderless typographic tab strip (text-only links/tabs "
-        "with an animated active underline indicator, max 1 row). Tuck secondary filters (dietary, sort, tags) into a "
+        f"with an animated active underline indicator, max 1 row). Tuck secondary filters ({secondary_filter_examples}) into a "
         "sleek minimal inline toggle or quiet text links and a bottom-border-only search field — NEVER render stacked rows "
         "of outlined/bordered rectangular buttons or filter pills.\n"
-        "- Open-Canvas Item, Menu & Catalog Lists: NEVER wrap every catalog item, menu dish, or listing in identical white "
+        f"- Open-Canvas Item & Catalog Lists: NEVER wrap every {item_kind_examples} in identical white "
         "bordered rectangular cards inside a rigid multi-column CRUD grid. Default to open canvas composition: generous "
         "whitespace, 2-column or clean editorial rows separated ONLY by `1px` warm hairline horizontal dividers (`border-b "
         "var(--border)`), crisp typographic hierarchy (item title + evocative human description + tabular right-aligned "
-        "price/metric), and borderless editorial imagery with generous aspect ratios. Reserve `var(--surface)` boxed cards "
-        "strictly for 1–2 special focal callouts (e.g. a Featured Tasting Highlight or Order Summary), never every row.\n"
+        f"{metric_label}), and borderless editorial imagery with generous aspect ratios. Reserve `var(--surface)` boxed cards "
+        f"strictly for 1–2 special focal callouts (e.g. a {focal_examples}), never every row.\n"
         "- Tactile Inline Action Controls: Avoid heavy dark solid rectangular `+ Add` buttons paired with bordered "
         "sliders/icon boxes. Use quiet, tactile inline controls — an underlined `Add +` link or clean hairline circular "
         "`+` button that smoothly transitions into a compact inline `− 1 +` stepper on click.\n\n"
@@ -891,8 +910,7 @@ def _build_web_prompt(
         "`var(--accent)`, `var(--accent-ink)`, `var(--border)`, `var(--font-display)`, `var(--font-body)`, "
         "`var(--font-mono)`, `var(--radius-card)`, `var(--shadow-card)`) across layout surfaces and typography.\n"
         "2. Write warm, natural, domain-authentic copy tailored to the user brief with varied sentence cadence. NEVER use "
-        "Lorem Ipsum, formulaic 3-noun comma lists ('Artisan X, Y glaze, spiced Z.'), cliché buzzwords ('Artisan', "
-        "'Curated', 'Crafted', 'Elevated', '& Ember'), database-style section codes ('Menu Table 07'), or cliché slogans "
+        f"Lorem Ipsum, formulaic 3-noun comma lists ({banned_copy_examples}), or cliché slogans "
         "('Unlock the future of...', 'Supercharge your workflow', 'Next-gen AI...').\n"
         "3. Never reference external unverified image URLs that could 404; use clean inline SVGs, structured data tables, "
         "editorial diagrams, or crisp CSS geometric compositions instead.\n"
@@ -902,6 +920,14 @@ def _build_web_prompt(
         f"{scroll_section}"
         f"{critique_section}"
     )
+
+
+_TAILWIND_VAR_SIZE_RE = re.compile(r"\btext-\[var\(--(h1-size|h2-size|body-size)\)\]")
+
+
+def _fix_tailwind_size_classes(html: str) -> str:
+    """Rewrite Tailwind text-[var(--h1-size)] color-ambiguity bug into text-[length:var(--h1-size)]."""
+    return _TAILWIND_VAR_SIZE_RE.sub(r"text-[length:var(--\1)]", html)
 
 
 def build_web(
@@ -934,6 +960,7 @@ def build_web(
         raise ValueError("Gemini returned empty HTML during Web generation.")
 
     html = strip_code_fences(str(raw_html))
+    html = _fix_tailwind_size_classes(html)
     html = ensure_tokens_in_html(html, tokens_block)
 
     out_dir.mkdir(parents=True, exist_ok=True)

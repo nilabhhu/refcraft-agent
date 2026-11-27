@@ -13,6 +13,7 @@ from urllib.parse import quote_plus
 
 from google import genai
 from google.genai import types
+import httpx
 
 from refcraft.config import Settings, settings
 from refcraft.schemas import CritiqueResult, DesignSpec
@@ -93,9 +94,33 @@ _LOCAL_HOME_PATH_RE = re.compile(r"(?i)(?:[a-z]:[\\/]+u" + r"sers|/u" + r"sers|/
 _QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:api_?key|access_?token|token|key)=)([^&\s\"']+)")
 _RETRY_SECONDS_RE = re.compile(r"retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
 _RETRY_DELAY_FIELD_RE = re.compile(r"retryDelay[\"'\s:]+(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
-_EXHAUSTED_DAILY_MODELS: set[str] = set()
+DAILY_QUOTA_COOLDOWN_SECONDS: float = 3600.0
+_EXHAUSTED_DAILY_MODELS: dict[str, float] = {}
 GEMINI_TIMEOUT_SECONDS: float = 45.0
 GEMINI_TIMEOUT_MS: int = 45000
+
+_HOSPITALITY_NICHE_RE = re.compile(
+    r"\b(?:restaurant|bistro|brasserie|trattoria|osteria|cafe|café|coffee|roastery|dining|bakery|"
+    r"pastry|kitchen|hospitality|culinary|food|menu|ramen|izakaya|sushi|chef|hotel|winery|brewery|cocktail|bar)\b",
+    re.IGNORECASE,
+)
+
+
+def is_hospitality_niche(niche: str, user_prompt: str = "") -> bool:
+    """Return True when niche or prompt describes hospitality, restaurant, dining, or beverage domains."""
+    combined = f"{niche} {user_prompt}"
+    return bool(_HOSPITALITY_NICHE_RE.search(combined))
+
+
+def _is_model_daily_exhausted(model_name: str) -> bool:
+    """Return True when ``model_name`` hit daily quota within ``DAILY_QUOTA_COOLDOWN_SECONDS``."""
+    ts = _EXHAUSTED_DAILY_MODELS.get(model_name)
+    if ts is None:
+        return False
+    if (time.monotonic() - ts) >= DAILY_QUOTA_COOLDOWN_SECONDS:
+        _EXHAUSTED_DAILY_MODELS.pop(model_name, None)
+        return False
+    return True
 
 
 def _read_setting(active_settings: Settings, key: str, default: str = "") -> str:
@@ -129,9 +154,42 @@ def _summarize_error_line(exc: Exception, max_len: int = 140) -> str:
     return single_line[: max_len - 3].rstrip() + "..."
 
 
+_CONNECTION_DROP_EXC_TYPES = (
+    httpx.RemoteProtocolError,
+    httpx.ConnectError,
+    httpx.ReadError,
+    httpx.ConnectTimeout,
+    httpx.ReadTimeout,
+    ConnectionResetError,
+    BrokenPipeError,
+)
+
+
+def _is_connection_drop_error(exc: Exception) -> bool:
+    """Detect dropped HTTP/2 or TCP connections such as RemoteProtocolError ('Server disconnected')."""
+    if isinstance(exc, _CONNECTION_DROP_EXC_TYPES):
+        return True
+    cause = getattr(exc, "__cause__", None)
+    context = getattr(exc, "__context__", None)
+    if isinstance(cause, _CONNECTION_DROP_EXC_TYPES) or isinstance(context, _CONNECTION_DROP_EXC_TYPES):
+        return True
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "server disconnected",
+            "remoteprotocolerror",
+            "connection reset",
+            "incomplete chunked read",
+            "connecterror",
+            "readerror",
+        )
+    )
+
+
 def _is_retryable_gemini_error(exc: Exception) -> bool:
-    """Detect transient 429/quota, 503/unavailable, or timeout errors from google-genai."""
-    if isinstance(exc, (TimeoutError, concurrent.futures.TimeoutError)):
+    """Detect transient 429/quota, 503/unavailable, dropped-connection, or timeout errors from google-genai."""
+    if isinstance(exc, (TimeoutError, concurrent.futures.TimeoutError)) or _is_connection_drop_error(exc):
         return True
     code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
     if code in (429, 503, 502, 504, 408):
@@ -253,18 +311,19 @@ def _call_model_with_retries(
         except Exception as exc:
             last_exc = exc
             if _is_daily_exhaustion(exc):
-                _EXHAUSTED_DAILY_MODELS.add(model.strip())
+                _EXHAUSTED_DAILY_MODELS[model.strip()] = time.monotonic()
                 raise
             if _is_non_retryable_quota(exc):
                 raise
-            if not _is_retryable_gemini_error(exc) or attempt >= max_retries:
+            effective_retries = min(max_retries, 2) if _is_connection_drop_error(exc) else max_retries
+            if not _is_retryable_gemini_error(exc) or attempt >= effective_retries:
                 raise
             delay = _extract_retry_delay(exc, attempt, base_delay)
             logger.warning(
                 "Gemini %s retry %d/%d in %.1fs: %s",
                 model,
                 attempt + 1,
-                max_retries,
+                effective_retries,
                 delay,
                 _summarize_error_line(exc),
             )
@@ -306,14 +365,15 @@ def generate_content_with_retry(
     max_retries: int = 3,
     base_delay: float = 2.0,
     timeout_seconds: float | None = GEMINI_TIMEOUT_SECONDS,
+    used_model_out: list[str] | None = None,
 ) -> Any:
     """Call Gemini generate_content with exponential backoff, explicit timeout, and fallback models."""
     primary_clean = model.strip()
-    skip_primary = primary_clean in _EXHAUSTED_DAILY_MODELS
+    skip_primary = _is_model_daily_exhausted(primary_clean)
     try:
         if skip_primary:
             raise RuntimeError(f"429 RESOURCE_EXHAUSTED: {primary_clean} already exhausted daily quota.")
-        return _call_model_with_retries(
+        resp = _call_model_with_retries(
             client,
             model=model,
             contents=contents,
@@ -322,6 +382,9 @@ def generate_content_with_retry(
             base_delay=base_delay,
             timeout_seconds=timeout_seconds,
         )
+        if used_model_out is not None:
+            used_model_out.append(primary_clean)
+        return resp
     except Exception as exc:
         msg = str(exc).lower()
         is_missing = "not found" in msg or "404" in msg or "no longer available" in msg
@@ -342,7 +405,7 @@ def generate_content_with_retry(
                 fb,
             )
             try:
-                return _call_model_with_retries(
+                resp = _call_model_with_retries(
                     client,
                     model=fb,
                     contents=contents,
@@ -351,6 +414,9 @@ def generate_content_with_retry(
                     base_delay=base_delay,
                     timeout_seconds=timeout_seconds,
                 )
+                if used_model_out is not None:
+                    used_model_out.append(fb)
+                return resp
             except Exception as fb_exc:
                 last_exc = fb_exc
                 fb_msg = str(fb_exc).lower()
@@ -433,38 +499,197 @@ def _to_css_shadow(shadow_style: str) -> str:
     return "0 2px 8px rgba(15, 23, 42, 0.06)"
 
 
+_NON_GOOGLE_FONT_FALLBACKS: dict[str, str] = {
+    "satoshi": "Plus Jakarta Sans",
+    "clash display": "Space Grotesk",
+    "cabinet grotesk": "DM Sans",
+    "general sans": "Inter",
+    "switzer": "Inter",
+    "neue montreal": "Inter",
+    "pp neue montreal": "Inter",
+    "mona sans": "Plus Jakarta Sans",
+    "hubot sans": "Space Grotesk",
+    "aeonik": "DM Sans",
+    "suisse intl": "Inter",
+    "gt walsheim": "Plus Jakarta Sans",
+    "sohne": "Inter",
+    "soehne": "Inter",
+    "graphik": "Inter",
+    "fk grotesk": "Space Grotesk",
+    "roobert": "Plus Jakarta Sans",
+    "founders grotesk": "DM Sans",
+    "recife": "Newsreader",
+    "editorial new": "Cormorant Garamond",
+    "pp editorial new": "Cormorant Garamond",
+}
+
+_KNOWN_GOOGLE_FONTS: frozenset[str] = frozenset(
+    {
+        "archivo",
+        "bebas neue",
+        "bricolage grotesque",
+        "cormorant garamond",
+        "dm mono",
+        "dm sans",
+        "dm serif display",
+        "eb garamond",
+        "fira code",
+        "fraunces",
+        "geist",
+        "geist mono",
+        "ibm plex mono",
+        "ibm plex sans",
+        "ibm plex serif",
+        "instrument sans",
+        "instrument serif",
+        "inter",
+        "jetbrains mono",
+        "lato",
+        "libre baskerville",
+        "lora",
+        "manrope",
+        "merriweather",
+        "montserrat",
+        "newsreader",
+        "noto sans",
+        "noto serif",
+        "nunito",
+        "open sans",
+        "outfit",
+        "playfair display",
+        "plus jakarta sans",
+        "poppins",
+        "public sans",
+        "roboto",
+        "roboto mono",
+        "roboto slab",
+        "sora",
+        "source code pro",
+        "source sans 3",
+        "source serif 4",
+        "space grotesk",
+        "space mono",
+        "syne",
+        "work sans",
+    }
+)
+
+_GOOGLE_FONT_PROBE_CACHE: dict[str, bool] = {}
+_GOOGLE_WEIGHTS_PARAM = ":wght@400;500;600;700"
+_ROLE_DEFAULT_GOOGLE_FONT: dict[str, tuple[str, str]] = {
+    "display": ("Instrument Serif", "sans-serif"),
+    "body": ("Plus Jakarta Sans", "sans-serif"),
+    "mono": ("JetBrains Mono", "monospace"),
+}
+
+
+def _probe_google_font_url(url: str) -> bool:
+    """Return False when Google Fonts explicitly rejects a stylesheet (HTTP >= 400); True otherwise."""
+    cached = _GOOGLE_FONT_PROBE_CACHE.get(url)
+    if cached is not None:
+        return cached
+    ok = True
+    try:
+        resp = httpx.get(url, timeout=1.5, follow_redirects=True)
+        ok = resp.status_code < 400
+    except Exception:
+        ok = True
+    _GOOGLE_FONT_PROBE_CACHE[url] = ok
+    return ok
+
+
+def _resolve_google_font_href(family: str, role: str) -> tuple[str | None, str | None]:
+    """Build a valid weighted Google Fonts URL and optional fallback Google Font family."""
+    key = family.lower()
+    if key in _SYSTEM_FONT_NAMES:
+        return None, None
+
+    if key in _NON_GOOGLE_FONT_FALLBACKS:
+        fallback_family = _NON_GOOGLE_FONT_FALLBACKS[key]
+        encoded = quote_plus(fallback_family)
+        return (
+            f"https://fonts.googleapis.com/css2?family={encoded}{_GOOGLE_WEIGHTS_PARAM}&display=swap",
+            fallback_family,
+        )
+
+    encoded = quote_plus(family)
+    weighted_url = f"https://fonts.googleapis.com/css2?family={encoded}{_GOOGLE_WEIGHTS_PARAM}&display=swap"
+    if key in _KNOWN_GOOGLE_FONTS:
+        return weighted_url, None
+
+    if _probe_google_font_url(weighted_url):
+        return weighted_url, None
+
+    plain_url = f"https://fonts.googleapis.com/css2?family={encoded}&display=swap"
+    if _probe_google_font_url(plain_url):
+        return plain_url, None
+
+    fallback_family = _ROLE_DEFAULT_GOOGLE_FONT.get(role, ("Plus Jakarta Sans", "sans-serif"))[0]
+    fb_encoded = quote_plus(fallback_family)
+    return (
+        f"https://fonts.googleapis.com/css2?family={fb_encoded}{_GOOGLE_WEIGHTS_PARAM}&display=swap",
+        fallback_family,
+    )
+
+
+def _append_fallback_family(font_stack_css: str, fallback_family: str | None) -> str:
+    """Insert a resolved fallback Google Font ahead of generic families when missing."""
+    if not fallback_family:
+        return font_stack_css
+    lowered = font_stack_css.lower()
+    if fallback_family.lower() in lowered:
+        return font_stack_css
+    parts = [p.strip() for p in font_stack_css.split(",") if p.strip()]
+    if not parts:
+        return f"'{fallback_family}', sans-serif"
+    if len(parts) == 1:
+        return f"{parts[0]}, '{fallback_family}'"
+    return ", ".join([parts[0], f"'{fallback_family}'", *parts[1:]])
+
+
 def build_css_tokens(spec: DesignSpec) -> str:
     """Build Google Fonts links and `:root` CSS variables locked to a DesignSpec."""
-    google_fonts: list[str] = []
-    seen_fonts: set[str] = set()
-    for raw_font in (
-        spec.typography.display_font,
-        spec.typography.body_font,
-        spec.typography.mono_font,
-    ):
+    font_specs = (
+        ("display", spec.typography.display_font, "sans-serif"),
+        ("body", spec.typography.body_font, "sans-serif"),
+        ("mono", spec.typography.mono_font, "monospace"),
+    )
+
+    resolved_hrefs: list[str] = []
+    seen_hrefs: set[str] = set()
+    stack_fallbacks: dict[str, str | None] = {}
+
+    for role, raw_font, _ in font_specs:
         family = primary_font_name(raw_font)
-        key = family.lower()
-        if family and key not in _SYSTEM_FONT_NAMES and key not in seen_fonts:
-            seen_fonts.add(key)
-            google_fonts.append(family)
+        href, fallback_family = _resolve_google_font_href(family, role) if family else (None, None)
+        stack_fallbacks[role] = fallback_family
+        if href and href not in seen_hrefs:
+            seen_hrefs.add(href)
+            resolved_hrefs.append(href)
 
     link_lines: list[str] = []
-    if google_fonts:
+    if resolved_hrefs:
         link_lines.extend(
             [
                 '<link rel="preconnect" href="https://fonts.googleapis.com">',
                 '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>',
             ]
         )
-        for family in google_fonts:
-            encoded = quote_plus(family)
-            link_lines.append(
-                f'<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family={encoded}&display=swap">'
-            )
+        for href in resolved_hrefs:
+            link_lines.append(f'<link rel="stylesheet" href="{href}">')
 
-    font_display_css = _format_css_font_stack(spec.typography.display_font, "sans-serif")
-    font_body_css = _format_css_font_stack(spec.typography.body_font, "sans-serif")
-    font_mono_css = _format_css_font_stack(spec.typography.mono_font, "monospace")
+    font_display_css = _append_fallback_family(
+        _format_css_font_stack(spec.typography.display_font, "sans-serif"),
+        stack_fallbacks.get("display"),
+    )
+    font_body_css = _append_fallback_family(
+        _format_css_font_stack(spec.typography.body_font, "sans-serif"),
+        stack_fallbacks.get("body"),
+    )
+    font_mono_css = _append_fallback_family(
+        _format_css_font_stack(spec.typography.mono_font, "monospace"),
+        stack_fallbacks.get("mono"),
+    )
     radius_css = _to_css_unit(spec.border_radius_card)
     shadow_css = _to_css_shadow(spec.shadow_style)
     h1_css = _to_css_unit(spec.typography.h1_size)
@@ -501,6 +726,15 @@ html, body {{
   font-size: var(--body-size);
   line-height: var(--line-height);
   -webkit-font-smoothing: antialiased;
+}}
+h1 {{
+  font-family: var(--font-display);
+  font-size: var(--h1-size);
+  letter-spacing: var(--letter-spacing-display);
+}}
+h2 {{
+  font-family: var(--font-display);
+  font-size: var(--h2-size);
 }}
 @media (prefers-reduced-motion: reduce) {{
   *, *::before, *::after {{
@@ -581,6 +815,8 @@ def ensure_tokens_in_html(html: str, tokens_block: str) -> str:
 
 
 __all__ = [
+    "DAILY_QUOTA_COOLDOWN_SECONDS",
+    "is_hospitality_niche",
     "redact_sensitive_text",
     "generate_content_with_retry",
     "get_genai_client",

@@ -127,10 +127,13 @@ def compute_design_spec_cache_key(
     niche: str,
     reference_urls: list[str],
     model: str,
+    user_prompt: str = "",
 ) -> str:
-    """Build a deterministic hash key over ``(niche, format, reference_urls, model)``."""
+    """Build a deterministic hash key over ``(niche, format, reference_urls, model, brief)``."""
     canonical_urls = "|".join(u.strip() for u in reference_urls if u.strip())
-    raw_key = f"{target_format}|{niche.strip().lower()}|{canonical_urls}|{model.strip()}"
+    normalized_brief = " ".join(user_prompt.strip().lower().split())
+    brief_hash = hashlib.sha256(normalized_brief.encode("utf-8")).hexdigest()[:8] if normalized_brief else "nobrief"
+    raw_key = f"{target_format}|{niche.strip().lower()}|{canonical_urls}|{model.strip()}|{brief_hash}"
     return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:16]
 
 
@@ -139,12 +142,13 @@ def load_cached_design_spec(
     niche: str,
     reference_urls: list[str],
     model: str,
+    user_prompt: str = "",
     *,
     cache_dir: Path | None = None,
 ) -> DesignSpec | None:
-    """Load a cached DesignSpec matching ``(niche, format, reference_urls_hash, model)``."""
+    """Load a cached DesignSpec matching ``(niche, format, reference_urls_hash, model, brief_hash)``."""
     entry_dir = get_cache_dir(target_format, niche, cache_dir=cache_dir)
-    key = compute_design_spec_cache_key(target_format, niche, reference_urls, model)
+    key = compute_design_spec_cache_key(target_format, niche, reference_urls, model, user_prompt=user_prompt)
     keyed_path = entry_dir / f"design_spec.{key}.json"
     if not keyed_path.is_file():
         return None
@@ -161,13 +165,14 @@ def save_cached_design_spec(
     reference_urls: list[str],
     model: str,
     spec: DesignSpec,
+    user_prompt: str = "",
     *,
     cache_dir: Path | None = None,
 ) -> Path:
     """Persist DesignSpec next to cached reference screenshots under its keyed filename."""
     entry_dir = get_cache_dir(target_format, niche, cache_dir=cache_dir)
     entry_dir.mkdir(parents=True, exist_ok=True)
-    key = compute_design_spec_cache_key(target_format, niche, reference_urls, model)
+    key = compute_design_spec_cache_key(target_format, niche, reference_urls, model, user_prompt=user_prompt)
     keyed_path = entry_dir / f"design_spec.{key}.json"
     serialized = spec.model_dump_json(indent=2)
     keyed_path.write_text(serialized, encoding="utf-8")

@@ -221,6 +221,18 @@ def test_mcp_refcraft_audit_site_and_cli_help(
         return expected_payload
 
     monkeypatch.setattr(mcp_server, "audit_live_site", _fake_audit_live_site)
+    monkeypatch.setenv("REFCRAFT_ALLOW_LOCAL_REFS", "0")
+    monkeypatch.setattr(mcp_server.settings, "REFCRAFT_ALLOW_LOCAL_REFS", False)
+    with pytest.raises(mcp_server.RefCraftToolError, match="blocked in MCP mode"):
+        asyncio.run(
+            mcp_server.refcraft_audit_site(
+                url="http://localhost:5173",
+                spec_path=str(spec_path),
+                out_dir=str(tmp_path / "out"),
+            )
+        )
+
+    monkeypatch.setenv("REFCRAFT_ALLOW_LOCAL_REFS", "1")
     result = asyncio.run(
         mcp_server.refcraft_audit_site(
             url="http://localhost:5173",

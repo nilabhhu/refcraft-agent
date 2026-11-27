@@ -22,6 +22,7 @@ from refcraft.builders.base import (
     GEMINI_TIMEOUT_SECONDS,
     generate_content_with_retry,
     get_genai_client,
+    is_hospitality_niche,
     redact_sensitive_text,
     resolve_gemini_model,
     strip_code_fences,
@@ -34,9 +35,7 @@ from refcraft.synthesizer import _prepare_image_part, _resolve_screenshot_path
 logger = logging.getLogger(__name__)
 
 _MAX_PREVIEW_HEIGHT = 4500
-_MAX_PPT_SLIDES = 4
-_MAX_PDF_PAGES = 3
-_MAX_CRITIQUE_IMAGES = 3
+_MAX_REF_IMAGES = 6
 
 
 def _resolve_critic_model(model: str | None = None) -> str:
@@ -63,7 +62,7 @@ def _render_ppt_wireframes(pptx_path: Path, preview_dir: Path) -> list[Path]:
     font_body = ImageFont.load_default(size=13)
     rendered: list[Path] = []
 
-    for idx, slide in enumerate(list(prs.slides)[:_MAX_PPT_SLIDES], start=1):
+    for idx, slide in enumerate(list(prs.slides), start=1):
         bg_hex = "#FFFFFF"
         try:
             if slide.background and slide.background.fill and slide.background.fill.fore_color:
@@ -152,7 +151,7 @@ async def _render_slides_html_previews(slides_html: Path, preview_dir: Path) -> 
                 )
                 await page.wait_for_timeout(150)
                 locators = page.locator(".slide-stage")
-                count = min(await locators.count(), _MAX_PPT_SLIDES)
+                count = await locators.count()
                 for idx in range(count):
                     out_png = preview_dir / f"output_slide_{idx + 1}.png"
                     await locators.nth(idx).screenshot(path=str(out_png), animations="disabled")
@@ -211,7 +210,27 @@ async def render_artifact_to_pngs(
                     with Image.open(fullpage_png) as img:
                         if img.height > _MAX_PREVIEW_HEIGHT:
                             img.crop((0, 0, img.width, _MAX_PREVIEW_HEIGHT)).save(fullpage_png)
-                    return [viewport_png, fullpage_png]
+
+                    mobile_png = preview_dir / "output_mobile.png"
+                    mobile_ctx = await browser.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=1)
+                    try:
+                        mobile_page = await mobile_ctx.new_page()
+                        try:
+                            await mobile_page.goto(uri, wait_until="networkidle", timeout=10000)
+                        except PlaywrightTimeoutError:
+                            if mobile_page.url == "about:blank":
+                                await mobile_page.goto(uri, wait_until="domcontentloaded", timeout=8000)
+                            else:
+                                await mobile_page.wait_for_load_state("domcontentloaded", timeout=5000)
+                        await mobile_page.evaluate(
+                            "() => Promise.race([document.fonts ? document.fonts.ready : Promise.resolve(), "
+                            "new Promise(r => setTimeout(r, 1500))])"
+                        )
+                        await mobile_page.wait_for_timeout(150)
+                        await mobile_page.screenshot(path=str(mobile_png), full_page=False, animations="disabled")
+                    finally:
+                        await mobile_ctx.close()
+                    return [viewport_png, fullpage_png, mobile_png]
                 finally:
                     await context.close()
             finally:
@@ -220,7 +239,7 @@ async def render_artifact_to_pngs(
     if target_format == "pdf":
         rendered: list[Path] = []
         with pymupdf.open(str(artifact_path)) as doc:
-            for idx in range(min(len(doc), _MAX_PDF_PAGES)):
+            for idx in range(len(doc)):
                 pix = doc[idx].get_pixmap(dpi=150)
                 page_png = preview_dir / f"output_page_{idx + 1}.png"
                 pix.save(str(page_png))
@@ -251,7 +270,7 @@ async def render_artifact_to_pngs(
                         rendered_slides: list[Path] = []
                         pdf_doc = pypdfium2.PdfDocument(str(pdf_file))
                         try:
-                            for idx in range(min(len(pdf_doc), _MAX_PPT_SLIDES)):
+                            for idx in range(len(pdf_doc)):
                                 bitmap = pdf_doc[idx].render(scale=150 / 72.0)
                                 pil_img = bitmap.to_pil()
                                 out_png = preview_dir / f"output_slide_{idx + 1}.png"
@@ -281,14 +300,32 @@ async def render_artifact_to_pngs(
     raise ValueError(f"Unsupported target_format for preview rendering: {target_format!r}")
 
 
-def _build_critique_prompt(spec: DesignSpec, user_prompt: str, output_count: int, ref_count: int) -> str:
+def _build_critique_prompt(
+    spec: DesignSpec,
+    user_prompt: str,
+    output_count: int,
+    ref_count: int,
+    preview_context: str = "",
+) -> str:
     """Build the impeccable-grade multimodal visual critique prompt."""
     anti_slop = "\n".join(f"  - {r}" for r in spec.anti_slop_rules)
     safe_prompt = redact_sensitive_text(user_prompt.strip())
+    is_hospitality = is_hospitality_niche(spec.niche, safe_prompt)
+    crud_examples = (
+        "a generic Tailwind/shadcn admin table, a stacked row of bordered filter-pill buttons, a delivery card "
+        "template wrapping every dish/item in identical white bordered rectangles, or robotic 3-noun AI cliché copy "
+        "('Artisan ...', '& Ember', 'Menu Table 07')"
+        if is_hospitality
+        else "a generic Tailwind/shadcn admin table, a stacked row of bordered filter-pill buttons, a CRUD catalog "
+        "template wrapping every entry in identical white bordered rectangles, or robotic 3-noun AI cliché copy "
+        "('Next-gen ...', 'Seamless ...', 'Section Table 07')"
+    )
+    context_block = f"IMAGE LAYOUT: {preview_context.strip()}\n\n" if preview_context.strip() else ""
     return (
         "You are an exacting Design Critic performing an impartial, impeccable-grade visual audit.\n"
         f"You are given {output_count} rendered preview image(s) of the generated `{spec.target_format}` artifact "
         f"followed by {ref_count} reference screenshot(s) from the target niche.\n\n"
+        f"{context_block}"
         f"NICHE: {spec.niche}\n"
         f"USER BRIEF: {safe_prompt}\n"
         f"EXPECTED PALETTE: bg={spec.palette.bg}, surface={spec.palette.surface}, ink={spec.palette.ink}, "
@@ -302,10 +339,8 @@ def _build_critique_prompt(spec: DesignSpec, user_prompt: str, output_count: int
         "surface tonal discipline, and 60/30/10 color restraint without drifting to default styling?\n"
         "2. AI slop detection: flag any generic purple/indigo-to-cyan gradients, identical 3-column emoji icon cards, "
         "neon glow blobs, low text contrast (<4.5:1), cramped padding, or cliché marketing copy ('Unlock the future of...').\n"
-        "3. Anti-CRUD / Editorial Authenticity Check: scrutinize the layout carefully — if the page looks like a "
-        "generic Tailwind/shadcn admin table, a stacked row of bordered filter-pill buttons, a Zomato/SaaS delivery card "
-        "template wrapping every listing/dish in identical white bordered rectangles, or robotic 3-noun AI cliché copy "
-        "('Artisan ...', '& Ember', 'Menu Table 07'), add `'boxy_crud_cards'`, `'boxy_filter_bar'`, or "
+        "3. Anti-CRUD / Editorial Authenticity Check: scrutinize the layout carefully — if the page looks like "
+        f"{crud_examples}, add `'boxy_crud_cards'`, `'boxy_filter_bar'`, or "
         "`'robotic_ai_copy'` to `slop_detected`, cap `score <= 6`, and set `passed = false` so the next round redesigns "
         "with borderless editorial tabs and open hairline-divided typography rows.\n"
         "4. Layout defects: check for clipped or overlapping text, horizontal overflow, broken alignment, empty dead space, "
@@ -335,16 +370,23 @@ def critique_output(
     model: str | None = None,
     client: genai.Client | None = None,
     deterministic_issues: list[Any] | None = None,
+    max_output_images: int | None = None,
+    preview_context: str = "",
 ) -> CritiqueResult:
-    """Critique rendered output previews against references and DesignSpec using Gemini."""
+    """Critique all rendered output previews against references and DesignSpec using Gemini.
+
+    By default passes every preview image (desktop + mobile or all slides/pages) so weak views are never skipped;
+    ``preview_context`` tells the critic what each output image shows (e.g. top-to-bottom page slices).
+    """
     if not output_pngs:
         raise ValueError("output_pngs must contain at least one rendered preview PNG.")
 
     active_client = get_genai_client(client)
     active_model = _resolve_critic_model(model)
 
+    selected_outputs = output_pngs[: max(1, max_output_images)] if max_output_images is not None else output_pngs
     output_parts: list[types.Part] = []
-    for png_path in output_pngs[:_MAX_CRITIQUE_IMAGES]:
+    for png_path in selected_outputs:
         if png_path.is_file():
             output_parts.append(_prepare_image_part(png_path))
     if not output_parts:
@@ -354,10 +396,10 @@ def critique_output(
     pinned_entry_dir = get_pinned_dir(spec.target_format, spec.niche)
     ref_parts: list[types.Part] = []
     for ref in refs:
-        if len(ref_parts) >= _MAX_CRITIQUE_IMAGES:
+        if len(ref_parts) >= _MAX_REF_IMAGES:
             break
         for raw_shot in ref.screenshot_paths:
-            if len(ref_parts) >= _MAX_CRITIQUE_IMAGES:
+            if len(ref_parts) >= _MAX_REF_IMAGES:
                 break
             resolved = _resolve_screenshot_path(raw_shot, None, cache_entry_dir) or _resolve_screenshot_path(
                 raw_shot, None, pinned_entry_dir
@@ -368,7 +410,9 @@ def critique_output(
                 except Exception as exc:
                     logger.warning("Skipping unreadable reference PNG %s: %s", resolved, exc)
 
-    prompt = _build_critique_prompt(spec, user_prompt, len(output_parts), len(ref_parts))
+    prompt = _build_critique_prompt(
+        spec, user_prompt, len(output_parts), len(ref_parts), preview_context=preview_context
+    )
     contents: list[Any] = [prompt, *output_parts, *ref_parts]
 
     fallback = resolve_gemini_model()

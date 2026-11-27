@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import logging
 import os
 import re
 import socket
 from pathlib import Path
-from urllib.parse import urlparse, urlunparse
+from typing import Any
+from urllib.parse import parse_qs, urlparse, urlunparse
 
 import httpx
 from ddgs import DDGS
@@ -42,6 +44,7 @@ _BLOCKED_HOST_EXACT = frozenset(
         "login.live.com",
         "login.microsoftonline.com",
         "appleid.apple.com",
+        "bing.com",
     }
 )
 
@@ -51,11 +54,39 @@ _LOGIN_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _BLOCKED_TITLE_RE = re.compile(
-    r"^(?:log\s*in|sign\s*in|sign\s*up|login|access\s+denied|just\s+a\s+moment\.{0,3}|403\s+forbidden)$",
+    r"(?:^(?:log\s*in|sign\s*in|sign\s*up|login|forbidden|403|404)$"
+    r"|just\s+a\s+moment|attention\s+required|access\s+denied|403\s+forbidden|404\s+not\s+found"
+    r"|page\s+not\s+found|verify\s+you\s+are\s+human|checking\s+your\s+browser"
+    r"|enable\s+javascript\s+and\s+cookies)",
     re.IGNORECASE,
 )
+_NON_HTML_PATH_SUFFIXES = (".xml", ".json", ".txt", ".rss", ".atom", ".yaml", ".yml", ".ico", ".svg")
+_SEARCH_RESULTS_PATH_RE = re.compile(r"(?:^|/)(?:search|aclick)(?:/|$)", re.IGNORECASE)
+_SEARCH_QUERY_KEYS = frozenset({"q", "s", "search", "query", "keyword", "keywords"})
 _LOCAL_REF_SUFFIXES = frozenset({".pdf", ".pptx"})
 _BLOCKED_LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
+
+
+def is_broken_title(title: str) -> bool:
+    """Return True when a page title indicates a bot challenge, Cloudflare gate, login, or 403/404 page."""
+    cleaned = title.strip()
+    if not cleaned:
+        return False
+    return bool(_BLOCKED_TITLE_RE.search(cleaned))
+
+
+def is_non_html_or_search_url(url: str) -> bool:
+    """Return True for robots.txt, XML/JSON feeds, ad-click trackers, or search-results pages."""
+    parsed = urlparse(url)
+    path_lower = (parsed.path or "").lower()
+    if path_lower.endswith("/robots.txt") or path_lower.endswith(_NON_HTML_PATH_SUFFIXES):
+        return True
+    if _SEARCH_RESULTS_PATH_RE.search(path_lower):
+        return True
+    query_keys = {k.lower() for k in parse_qs(parsed.query or "")}
+    if query_keys.intersection(_SEARCH_QUERY_KEYS):
+        return True
+    return False
 
 
 def is_public_http_url(url: str) -> bool:
@@ -174,12 +205,14 @@ def _is_filtered_reference(url: str, title: str = "", *, include_pinterest: bool
     if _LOGIN_PATH_RE.search(parsed.path or ""):
         return True
 
+    if is_non_html_or_search_url(url):
+        return True
+
     query_lower = (parsed.query or "").lower()
     if ("redirect_uri=" in query_lower or "return_to=" in query_lower) and "login" in query_lower:
         return True
 
-    cleaned_title = title.strip()
-    if cleaned_title and _BLOCKED_TITLE_RE.fullmatch(cleaned_title):
+    if is_broken_title(title):
         return True
 
     return False
@@ -452,18 +485,32 @@ def find_niche_references(
     def _run_bucket_a_ddgs() -> None:
         if len(bucket_a_all) >= count:
             return
-        queries = [
+        initial_queries = [
             f"{cleaned_niche} {hint} ({site_clause})",
             f"{cleaned_niche} {hint}",
         ]
+        try:
+            with ThreadPoolExecutor(max_workers=2) as ddgs_pool:
+                batch_results = list(ddgs_pool.map(lambda q: _search_ddgs(q, fetch_limit), initial_queries, timeout=15.0))
+        except Exception as exc:
+            logger.warning("DDGS initial batch query failed: %s", exc)
+            batch_results = []
+        for hits in batch_results:
+            if len(bucket_a_all) >= count:
+                break
+            _collect_filtered_hits(
+                hits,
+                bucket_a_all,
+                seen_web_keys,
+                allowlist_set,
+                count,
+                include_pinterest=False,
+            )
+
         for domain in allowlist:
             if len(bucket_a_all) >= count:
                 break
-            queries.append(f"{cleaned_niche} site:{domain}")
-
-        for query in queries:
-            if len(bucket_a_all) >= count:
-                break
+            query = f"{cleaned_niche} site:{domain}"
             try:
                 hits = _search_ddgs(query, fetch_limit)
                 _collect_filtered_hits(
@@ -477,17 +524,17 @@ def find_niche_references(
             except Exception as exc:
                 logger.warning("DDGS live-site query failed (%s): %s", query, exc)
 
-    _run_bucket_a_tavily()
-    _run_bucket_a_serper()
-    _run_bucket_a_ddgs()
-
-    bucket_a = [row for row in bucket_a_all if not is_pinterest_url(row["url"])][:web_target]
-    bucket_a_urls = {row["url"] for row in bucket_a}
-    bucket_a_overflow = [row for row in bucket_a_all if row["url"] not in bucket_a_urls]
+    def _run_bucket_a() -> None:
+        _run_bucket_a_tavily()
+        _run_bucket_a_serper()
+        _run_bucket_a_ddgs()
 
     bucket_b: list[dict[str, str]] = []
-    if include_pinterest and (count >= 2 or not bucket_a):
-        pin_target = min(2, max(pin_max_target, count - len(bucket_a)))
+
+    def _run_bucket_b() -> None:
+        if not include_pinterest or (count < 2 and len(bucket_a_all) > 0):
+            return
+        pin_target = min(2, max(pin_max_target, count - web_target))
         seen_pin_keys: set[str] = set()
         pin_queries = [
             f'site:pinterest.com/pin "{cleaned_niche}" {pin_hint}',
@@ -523,6 +570,21 @@ def find_niche_references(
                 except Exception as exc:
                     logger.warning("%s Pinterest pin search failed (%s): %s", provider_name, query, exc)
 
+    if include_pinterest and count >= 2:
+        with ThreadPoolExecutor(max_workers=2) as search_pool:
+            fut_a = search_pool.submit(_run_bucket_a)
+            fut_b = search_pool.submit(_run_bucket_b)
+            fut_a.result(timeout=20.0)
+            fut_b.result(timeout=20.0)
+    else:
+        _run_bucket_a()
+        if include_pinterest and not bucket_a_all:
+            _run_bucket_b()
+
+    bucket_a = [row for row in bucket_a_all if not is_pinterest_url(row["url"])][:web_target]
+    bucket_a_urls = {row["url"] for row in bucket_a}
+    bucket_a_overflow = [row for row in bucket_a_all if row["url"] not in bucket_a_urls]
+
     merged: list[dict[str, str]] = []
     seen_final: set[str] = set()
     for row in [*bucket_a, *bucket_b, *bucket_a_overflow]:
@@ -539,6 +601,8 @@ def find_niche_references(
 
 __all__ = [
     "find_niche_references",
+    "is_broken_title",
+    "is_non_html_or_search_url",
     "is_pinterest_pin_url",
     "is_pinterest_url",
     "is_public_http_url",

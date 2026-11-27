@@ -115,10 +115,12 @@ def test_render_artifact_to_pngs_html_and_pptx(
     )
 
     web_pngs = asyncio.run(render_artifact_to_pngs(html_file, "web", tmp_path / "web_previews"))
-    assert len(web_pngs) == 2
+    assert len(web_pngs) == 3
     assert all(p.is_file() and p.stat().st_size > 0 for p in web_pngs)
     with Image.open(web_pngs[0]) as vp_img:
         assert vp_img.size == (1440, 900)
+    with Image.open(web_pngs[2]) as mob_img:
+        assert mob_img.size == (390, 844)
 
     pptx_file = tmp_path / "deck.pptx"
     prs = Presentation()

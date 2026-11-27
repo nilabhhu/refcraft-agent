@@ -19,6 +19,7 @@ from refcraft.builders.base import (
     GEMINI_TIMEOUT_SECONDS,
     _summarize_error_line,
     generate_content_with_retry,
+    is_hospitality_niche,
     redact_sensitive_text,
     resolve_gemini_model,
     strip_code_fences,
@@ -164,20 +165,27 @@ def _format_ref_block(index: int, ref: ExtractedStyles) -> str:
 
 _CORE_ANTI_SLOP_BANS: tuple[str, ...] = (
     "No boxy filter or tab bars: ban stacked rows of bordered rectangular buttons; use borderless editorial tab strips with an active underline and a minimal bottom-border-only search trigger.",
-    "No box-in-a-box CRUD card grids: ban wrapping every catalog, menu, or listing item in identical bordered white rectangles; use open borderless 2-column hairline-divided rows and unframed asymmetric visuals.",
-    "No robotic AI copywriting: ban formulaic 3-noun comma lists, buzzwords ('Artisan', 'Curated', 'Crafted', 'Elevated', '& Ember'), and database-style labels ('Menu Table 07'); write warm, varied human copy.",
+    "No box-in-a-box CRUD card grids: ban wrapping every catalog, metric, or listing item in identical bordered white rectangles; use open borderless 2-column hairline-divided rows and unframed asymmetric visuals.",
+    "No robotic AI copywriting: ban formulaic 3-noun comma lists, buzzwords ('Next-gen', 'Seamless', 'Curated', 'Elevated'), and database-style labels ('Section Table 07'); write warm, varied human copy.",
+)
+
+_HOSPITALITY_ANTI_SLOP_BAN = (
+    "Hospitality copy & layout discipline: never use clichéd dining phrases ('& Ember', 'Artisan X, Y glaze, spiced Z.'), "
+    "table codes ('Menu Table 07'), stacked bordered dietary filter pills, or boxed 'Featured Tasting Highlight' delivery card grids."
 )
 
 
-def _ensure_anti_slop_baseline(spec: DesignSpec) -> DesignSpec:
-    """Guarantee every synthesized DesignSpec includes anti-boxy and human-copy guardrails."""
+def _ensure_anti_slop_baseline(spec: DesignSpec, user_prompt: str = "") -> DesignSpec:
+    """Guarantee every synthesized DesignSpec includes anti-boxy and domain-appropriate human-copy guardrails."""
     existing = list(spec.anti_slop_rules)
     joined = " ".join(existing).lower()
-    checks = (
+    checks: list[tuple[str, str]] = [
         ("boxy filter", _CORE_ANTI_SLOP_BANS[0]),
         ("crud card", _CORE_ANTI_SLOP_BANS[1]),
         ("robotic ai copy", _CORE_ANTI_SLOP_BANS[2]),
-    )
+    ]
+    if is_hospitality_niche(spec.niche, user_prompt):
+        checks.append(("hospitality copy", _HOSPITALITY_ANTI_SLOP_BAN))
     additions = [rule for marker, rule in checks if marker not in joined]
     if not additions:
         return spec
@@ -200,6 +208,17 @@ def _build_synthesis_prompt(
     safe_niche = redact_sensitive_text(niche.strip())
     safe_brief = redact_sensitive_text(user_prompt.strip())
 
+    is_hospitality = is_hospitality_niche(safe_niche, safe_brief)
+    copy_rule = (
+        "   - Robotic AI Copywriting: formulaic 3-ingredient comma lists ('Artisan X, Y glaze, spiced Z.'), cliché buzzwords "
+        "('Artisan', 'Curated', 'Crafted', 'Elevated', '& Ember'), and database-like headers ('Menu Table 07'). Require warm, "
+        "natural, human-sounding editorial copy with varied sentence rhythm.\n"
+        if is_hospitality
+        else "   - Robotic AI Copywriting: formulaic 3-noun comma lists ('Fast sync, clean UI, smart AI.'), cliché buzzwords "
+        "('Next-gen', 'Seamless', 'Curated', 'Elevated', 'Supercharge'), and database-like headers ('Section Table 07'). "
+        "Require specific, concrete domain-authentic editorial copy with varied sentence rhythm.\n"
+    )
+
     return (
         "You are RefCraft's Principal Design Director, guided by high-craft frontend engineering, "
         "optical typography, and tactile minimalist restraint.\n"
@@ -221,7 +240,7 @@ def _build_synthesis_prompt(
         "   - Classic visual slop: generic purple/indigo-to-cyan gradients, identical 3-column emoji icon card grids, floating neon glow blobs, and noisy heavy borders.\n"
         "   - Boxy Filter/Tab Bars: stacked rows of bordered rectangular buttons (`border` boxes around `All`, categories, and sub-filters). Require borderless editorial tab strips (active hairline underline or subtle typographic weight/color shift) with a minimal bottom-border-only search trigger.\n"
         "   - Box-in-a-Box Card Grids: wrapping every item in identical white bordered rectangular `<div>` cards inside a rigid 3-column CRUD grid. Require domain-native spatial layouts (e.g., open borderless 2-column editorial rows separated by fine horizontal hairline rules, asymmetric featured photography without heavy outer frames, and understated inline actions instead of bulky dark button + bordered-icon-box pairs).\n"
-        "   - Robotic AI Copywriting: formulaic 3-ingredient comma lists ('Artisan X, Y glaze, spiced Z.'), cliché buzzwords ('Artisan', 'Curated', 'Crafted', 'Elevated', '& Ember'), and database-like headers ('Menu Table 07'). Require warm, natural, human-sounding editorial copy with varied sentence rhythm.\n"
+        f"{copy_rule}"
         f"4. Format-aware tokens: {format_guidance}\n"
         "5. Source Transparency & Anti-Cloning Accountability: populate `DesignSpec.source_notes` with one entry "
         "per inspected reference URL specifying `url`, `dimension_borrowed` (one of `spacing_grid`, `type_scale`, "
@@ -323,6 +342,7 @@ def synthesize_design_spec(
     image_parts = _collect_image_parts(refs, out_dir, target_format, niche)
     contents: list[Any] = [prompt_text, *image_parts]
 
+    used_models: list[str] = []
     response = generate_content_with_retry(
         client,
         model=active_model,
@@ -333,6 +353,7 @@ def synthesize_design_spec(
             temperature=0.3,
         ),
         timeout_seconds=timeout_seconds,
+        used_model_out=used_models,
     )
 
     raw_text = getattr(response, "text", None)
@@ -342,7 +363,15 @@ def synthesize_design_spec(
     spec = _normalize_design_spec_payload(str(raw_text))
     spec = enforce_palette_originality(spec, refs)
     spec = auto_fix_palette_contrast(spec)
-    spec = _ensure_anti_slop_baseline(spec)
+    spec = _ensure_anti_slop_baseline(spec, user_prompt=user_prompt)
+    actual_model = used_models[-1].strip() if used_models else active_model
+    used_fallback = bool(used_models and actual_model != active_model)
+    spec = spec.model_copy(
+        update={
+            "synthesized_by_model": actual_model,
+            "is_fallback": used_fallback,
+        }
+    )
     if not spec.reference_urls and refs:
         spec = spec.model_copy(update={"reference_urls": [ref.url for ref in refs]})
 

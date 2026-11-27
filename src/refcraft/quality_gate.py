@@ -11,6 +11,7 @@ import re
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
+import pymupdf
 
 from refcraft.schemas import ColorPalette, CritiqueIssue, DesignSpec, ExtractedStyles, TargetFormat
 
@@ -204,15 +205,72 @@ def enforce_palette_originality(spec: DesignSpec, refs: list[ExtractedStyles]) -
     return auto_fix_palette_contrast(updated)
 
 
+def _adjust_lightness_hsl(hex_color: str, lightness: float) -> str:
+    """Return hex_color with HSL lightness set to ``lightness`` (clamped 0..1)."""
+    r, g, b = parse_hex_rgb(hex_color)
+    h, _, s = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+    clamped_l = max(0.0, min(1.0, lightness))
+    nr, ng, nb = colorsys.hls_to_rgb(h, clamped_l, s)
+    return (
+        f"#{max(0, min(255, round(nr * 255))):02X}"
+        f"{max(0, min(255, round(ng * 255))):02X}"
+        f"{max(0, min(255, round(nb * 255))):02X}"
+    )
+
+
+def _resolve_accessible_accent_pair(accent: str, accent_ink: str) -> tuple[str, str]:
+    """Ensure accent_ink vs accent reaches >=4.5:1 using #FFFFFF/#111111/#000000, then small HSL steps."""
+    if contrast_ratio(accent_ink, accent) >= 4.5:
+        return accent, accent_ink
+
+    candidate = _best_ink_for_ground(accent, light="#FFFFFF", dark="#111111")
+    if contrast_ratio(candidate, accent) >= 4.5:
+        return accent, candidate
+
+    if contrast_ratio("#000000", accent) >= 4.5:
+        return accent, "#000000"
+
+    r, g, b = parse_hex_rgb(accent)
+    _, base_l, _ = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+    dark_ink = "#111111" if contrast_ratio("#111111", "#FFFFFF") >= 4.5 else "#000000"
+
+    # Search outward in 0.015 HSL lightness steps for the smallest shift reaching >=4.5:1.
+    for step in range(1, 68):
+        delta = step * 0.015
+        darker_l = base_l - delta
+        lighter_l = base_l + delta
+        options: list[tuple[str, str]] = []
+        if darker_l >= 0.02:
+            darker_accent = _adjust_lightness_hsl(accent, darker_l)
+            if contrast_ratio("#FFFFFF", darker_accent) >= 4.5:
+                options.append((darker_accent, "#FFFFFF"))
+        if lighter_l <= 0.98:
+            lighter_accent = _adjust_lightness_hsl(accent, lighter_l)
+            if contrast_ratio(dark_ink, lighter_accent) >= 4.5:
+                options.append((lighter_accent, dark_ink))
+            elif contrast_ratio("#000000", lighter_accent) >= 4.5:
+                options.append((lighter_accent, "#000000"))
+        if options:
+            # Prefer direction matching original candidate ink polarity when both hit at identical distance.
+            if len(options) > 1 and contrast_ratio("#FFFFFF", accent) >= contrast_ratio("#000000", accent):
+                return options[0]
+            return options[0]
+
+    fallback_ink = "#FFFFFF" if contrast_ratio("#FFFFFF", accent) >= contrast_ratio("#000000", accent) else "#000000"
+    return accent, fallback_ink
+
+
 def auto_fix_palette_contrast(spec: DesignSpec) -> DesignSpec:
     """Guarantee WCAG AA (>=4.5:1) ink and accent_ink tokens without shifting palette mood."""
     p = spec.palette
     updates: dict[str, str] = {}
 
     if contrast_ratio(p.accent_ink, p.accent) < 4.5:
-        candidate = _best_ink_for_ground(p.accent, light="#FFFFFF", dark="#111111")
-        if contrast_ratio(candidate, p.accent) > contrast_ratio(p.accent_ink, p.accent):
-            updates["accent_ink"] = candidate
+        fixed_accent, fixed_ink = _resolve_accessible_accent_pair(p.accent, p.accent_ink)
+        if fixed_accent != p.accent:
+            updates["accent"] = fixed_accent
+        if fixed_ink != p.accent_ink:
+            updates["accent_ink"] = fixed_ink
 
     if contrast_ratio(p.ink, p.bg) < 4.5 or contrast_ratio(p.ink, p.surface) < 4.5:
         dark_score = min(contrast_ratio("#141413", p.bg), contrast_ratio("#141413", p.surface))
@@ -414,8 +472,78 @@ async def audit_web_dom_slop(html_path: Path) -> list[CritiqueIssue]:
             await browser.close()
 
 
+_WEB_TYPOGRAPHY_JS = """() => {
+    const h1 = document.querySelector("h1");
+    const h1FontSize = h1 ? parseFloat(window.getComputedStyle(h1).fontSize || "0") : null;
+    const fontLinks = Array.from(document.querySelectorAll('link[href*="fonts.googleapis.com"]'))
+        .map((el) => el.getAttribute("href") || "")
+        .filter(Boolean);
+    const faces = document.fonts ? Array.from(document.fonts) : [];
+    const loadedFaces = faces.filter((f) => f.status === "loaded");
+    const declaredWeights = Array.from(new Set(faces.map((f) => String(f.weight || "").trim()).filter(Boolean)));
+    const loadedWeights = Array.from(new Set(loadedFaces.map((f) => String(f.weight || "").trim()).filter(Boolean)));
+    return {
+        h1FontSize,
+        fontLinks,
+        declaredFontCount: faces.length,
+        loadedFontCount: loadedFaces.length,
+        declaredWeights,
+        loadedWeights,
+    };
+}"""
+
+
+def audit_web_typography_metrics(metrics: dict[str, object]) -> list[CritiqueIssue]:
+    """Verify desktop <h1> computed scale (>=32px) and real multi-weight Google Font loading."""
+    found: list[CritiqueIssue] = []
+    h1_size = metrics.get("h1FontSize")
+    if isinstance(h1_size, (int, float)) and not isinstance(h1_size, bool) and h1_size < 32.0:
+        found.append(
+            CritiqueIssue(
+                severity="high",
+                area="Typography hierarchy",
+                problem=(
+                    f"Primary <h1> computed fontSize is {float(h1_size):.1f}px (minimum 32px); "
+                    "display scale collapsed (check h1 CSS rule or use text-[length:var(--h1-size)])."
+                ),
+                exact_fix=(
+                    "Use explicit CSS `h1 { font-size: var(--h1-size); }` and Tailwind `text-[length:var(--h1-size)]` "
+                    "(never `text-[var(--h1-size)]`)."
+                ),
+            )
+        )
+
+    font_links = metrics.get("fontLinks")
+    if isinstance(font_links, list) and font_links:
+        loaded_count = metrics.get("loadedFontCount")
+        declared_weights = metrics.get("declaredWeights")
+        if isinstance(loaded_count, int) and loaded_count == 0:
+            found.append(
+                CritiqueIssue(
+                    severity="medium",
+                    area="Typography loading",
+                    problem="Google Fonts stylesheet linked but zero webfont faces reached 'loaded' status.",
+                    exact_fix="Verify Google Font family names, add ':wght@400;500;600;700', and keep clean fallbacks.",
+                )
+            )
+        elif any(":wght@" not in str(href) for href in font_links):
+            has_multi_weight = isinstance(declared_weights, list) and any(
+                str(w) in {"500", "600", "700"} for w in declared_weights
+            )
+            if not has_multi_weight:
+                found.append(
+                    CritiqueIssue(
+                        severity="medium",
+                        area="Typography weights",
+                        problem="Google Fonts links did not request or load real multi-weight faces (500/600/700).",
+                        exact_fix="Request ':wght@400;500;600;700' in Google Fonts CSS2 stylesheet URLs.",
+                    )
+                )
+    return found
+
+
 async def audit_html_dom(html_path: Path, target_format: TargetFormat) -> list[CritiqueIssue]:
-    """Verify horizontal overflow, broken images, visible text, and DOM Box-Slop in Chromium."""
+    """Verify horizontal overflow, broken images, visible text, typography scale/weights, and DOM Box-Slop in Chromium."""
     if not html_path.is_file():
         return []
 
@@ -434,10 +562,20 @@ async def audit_html_dom(html_path: Path, target_format: TargetFormat) -> list[C
                 try:
                     page = await context.new_page()
                     uri = html_path.resolve().as_uri()
+                    wait_until = "networkidle" if (target_format == "web" and vp["width"] == 1440) else "domcontentloaded"
                     try:
-                        await page.goto(uri, wait_until="domcontentloaded", timeout=10000)
+                        await page.goto(uri, wait_until=wait_until, timeout=10000)
                     except PlaywrightTimeoutError:
-                        continue
+                        if page.url == "about:blank":
+                            try:
+                                await page.goto(uri, wait_until="domcontentloaded", timeout=8000)
+                            except PlaywrightTimeoutError:
+                                continue
+                    if target_format == "web" and vp["width"] == 1440:
+                        await page.evaluate(
+                            "() => Promise.race([document.fonts ? document.fonts.ready : Promise.resolve(), "
+                            "new Promise(r => setTimeout(r, 2000))])"
+                        )
                     metrics = await page.evaluate(
                         """() => {
                             const doc = document.documentElement;
@@ -486,6 +624,8 @@ async def audit_html_dom(html_path: Path, target_format: TargetFormat) -> list[C
                             )
                         )
                     if target_format == "web" and vp["width"] == 1440:
+                        typo_metrics = await page.evaluate(_WEB_TYPOGRAPHY_JS)
+                        issues.extend(audit_web_typography_metrics(typo_metrics))
                         box_metrics = await page.evaluate(_DOM_BOX_SLOP_JS)
                         issues.extend(_box_slop_issues_from_metrics(box_metrics))
                 finally:
@@ -574,6 +714,60 @@ def audit_pptx_geometry(pptx_path: Path) -> list[CritiqueIssue]:
     return issues
 
 
+def audit_pdf_pages(pdf_path: Path) -> list[CritiqueIssue]:
+    """Flag blank or header/footer-only PDF pages caused by oversized break-inside: avoid blocks."""
+    if not pdf_path.is_file():
+        return []
+
+    issues: list[CritiqueIssue] = []
+    with pymupdf.open(str(pdf_path)) as doc:
+        if len(doc) == 0:
+            issues.append(
+                CritiqueIssue(
+                    severity="high",
+                    area="PDF pagination",
+                    problem="Generated PDF has 0 pages.",
+                    exact_fix="Ensure document.html renders non-empty printable content.",
+                )
+            )
+            return issues
+
+        for page_idx, page in enumerate(doc, start=1):
+            page_h = float(page.rect.height or 842.0)
+            blocks = page.get_text("blocks")
+            total_chars = 0
+            body_chars = 0
+            for block in blocks:
+                if len(block) < 7 or block[6] != 0:
+                    continue
+                compact = "".join(str(block[4]).split())
+                if not compact:
+                    continue
+                total_chars += len(compact)
+                mid_y = (float(block[1]) + float(block[3])) * 0.5
+                if 0.10 * page_h < mid_y < 0.90 * page_h:
+                    body_chars += len(compact)
+
+            has_images = len(page.get_images()) > 0
+            if total_chars < 30 or (body_chars <= 25 and not has_images):
+                issues.append(
+                    CritiqueIssue(
+                        severity="high",
+                        area=f"PDF page {page_idx} layout",
+                        problem=(
+                            f"PDF page {page_idx} contains near-zero body text "
+                            f"({body_chars} body chars, {total_chars} total chars; blank or header/footer only)."
+                        ),
+                        exact_fix=(
+                            "Remove break-inside: avoid from tall sections, tables, and wrapper divs so "
+                            "content flows across pages without blank gaps."
+                        ),
+                    )
+                )
+
+    return issues
+
+
 async def run_deterministic_quality_gate(
     artifact_path: Path,
     target_format: TargetFormat,
@@ -587,6 +781,7 @@ async def run_deterministic_quality_gate(
             issues.extend(audit_html_slop(artifact_path.read_text(encoding="utf-8", errors="ignore"), spec))
             issues.extend(await audit_html_dom(artifact_path, target_format))
     elif target_format == "pdf":
+        issues.extend(audit_pdf_pages(artifact_path))
         doc_html = artifact_path.parent / "document.html"
         if doc_html.is_file():
             issues.extend(audit_html_slop(doc_html.read_text(encoding="utf-8", errors="ignore"), spec))
@@ -607,9 +802,11 @@ __all__ = [
     "auto_fix_palette_contrast",
     "enforce_palette_originality",
     "audit_palette_contrast",
+    "audit_web_typography_metrics",
     "audit_html_slop",
     "audit_html_dom",
     "audit_web_dom_slop",
+    "audit_pdf_pages",
     "audit_pptx_geometry",
     "run_deterministic_quality_gate",
 ]

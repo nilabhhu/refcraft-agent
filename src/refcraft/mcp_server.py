@@ -11,10 +11,13 @@ from pathlib import Path
 from typing import Any, cast
 
 try:
-    from mcp.server.fastmcp import FastMCP  # type: ignore[import-not-found]
+    from mcp.server.mcpserver import MCPServer as FastMCP  # type: ignore[import-not-found]
+    from mcp.server.mcpserver.exceptions import ToolError  # type: ignore[import-not-found]
 except ImportError:
-    from mcp.server.mcpserver import MCPServer as FastMCP
+    from mcp.server.fastmcp import FastMCP  # type: ignore[import-not-found]
+    from mcp.server.fastmcp.exceptions import ToolError  # type: ignore[import-not-found]
 
+from refcraft.builders.base import _summarize_error_line
 from refcraft.cache import slugify
 from refcraft.config import PROJECT_ROOT, settings
 from refcraft.pipeline import (
@@ -32,6 +35,18 @@ _VALID_FORMATS = ("web", "pdf", "ppt", "apk")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 mcp = FastMCP("refcraft")
+
+
+class RefCraftToolError(ToolError, ValueError):
+    """MCP ToolError preserving ValueError compatibility while suppressing server tracebacks."""
+
+
+def _format_mcp_error(exc: Exception) -> str:
+    """Produce a concise, redacted single-line MCP failure reason."""
+    summary = _summarize_error_line(exc, max_len=280)
+    if isinstance(exc, ValueError):
+        return summary
+    return f"{type(exc).__name__}: {summary}"
 
 
 def _validate_format(target_format: str) -> TargetFormat:
@@ -127,24 +142,29 @@ async def refcraft_inspect_refs(
         force_rebuild: Bypass cached DesignSpec JSON and re-synthesize via Gemini.
         include_pinterest: Allow Pinterest visual pin search/capture alongside editorial references.
     """
-    fmt = _validate_format(target_format)
-    safe_urls = _validate_mcp_urls(urls)
-    refs, spec = await inspect_niche_references(
-        target_format=fmt,
-        niche=niche,
-        custom_urls=safe_urls,
-        use_cache=use_cache,
-        force_rebuild=force_rebuild,
-        include_adb=False,
-        include_pinterest=include_pinterest,
-    )
-    return {
-        "target_format": fmt,
-        "niche": niche,
-        "reference_urls": [ref.url for ref in refs],
-        "references": [ref.model_dump() for ref in refs],
-        "design_spec": spec.model_dump(),
-    }
+    try:
+        fmt = _validate_format(target_format)
+        safe_urls = _validate_mcp_urls(urls)
+        refs, spec = await inspect_niche_references(
+            target_format=fmt,
+            niche=niche,
+            custom_urls=safe_urls,
+            use_cache=use_cache,
+            force_rebuild=force_rebuild,
+            include_adb=False,
+            include_pinterest=include_pinterest,
+        )
+        return {
+            "target_format": fmt,
+            "niche": niche,
+            "reference_urls": [ref.url for ref in refs],
+            "references": [ref.model_dump() for ref in refs],
+            "design_spec": spec.model_dump(),
+        }
+    except ToolError:
+        raise
+    except Exception as exc:
+        raise RefCraftToolError(_format_mcp_error(exc)) from None
 
 
 @mcp.tool()
@@ -168,17 +188,22 @@ async def refcraft_plan_motion_bands(
         use_cache: Reuse cached captured references when available.
         include_pinterest: Include autonomous Pinterest visual moodboard pin discovery.
     """
-    safe_urls = _validate_mcp_urls(urls)
-    resolved_out = _resolve_and_check_mcp_path(out_dir) if out_dir.strip() else None
-    return await run_motion_plan_pipeline(
-        niche=niche,
-        user_prompt=prompt,
-        band_count=band_count,
-        custom_urls=safe_urls,
-        use_cache=use_cache,
-        include_pinterest=include_pinterest,
-        out_dir=resolved_out,
-    )
+    try:
+        safe_urls = _validate_mcp_urls(urls)
+        resolved_out = _resolve_and_check_mcp_path(out_dir) if out_dir.strip() else None
+        return await run_motion_plan_pipeline(
+            niche=niche,
+            user_prompt=prompt,
+            band_count=band_count,
+            custom_urls=safe_urls,
+            use_cache=use_cache,
+            include_pinterest=include_pinterest,
+            out_dir=resolved_out,
+        )
+    except ToolError:
+        raise
+    except Exception as exc:
+        raise RefCraftToolError(_format_mcp_error(exc)) from None
 
 
 @mcp.tool()
@@ -210,22 +235,27 @@ async def refcraft_build(
         plan_motion: Plan Google Flow video prompts + kinetic typography beats alongside the build.
         generate_flow_prompts: Deprecated alias for plan_motion.
     """
-    fmt = _validate_format(target_format)
-    safe_urls = _validate_mcp_urls(urls)
-    safe_videos = _validate_mcp_scroll_videos(scroll_videos)
-    return await run_build_pipeline(
-        target_format=fmt,
-        niche=niche,
-        user_prompt=prompt,
-        custom_urls=safe_urls,
-        max_rounds=max_rounds,
-        use_cache=use_cache,
-        force_rebuild=force_rebuild,
-        include_adb=False,
-        include_pinterest=include_pinterest,
-        scroll_videos=safe_videos,
-        plan_motion=plan_motion or generate_flow_prompts,
-    )
+    try:
+        fmt = _validate_format(target_format)
+        safe_urls = _validate_mcp_urls(urls)
+        safe_videos = _validate_mcp_scroll_videos(scroll_videos)
+        return await run_build_pipeline(
+            target_format=fmt,
+            niche=niche,
+            user_prompt=prompt,
+            custom_urls=safe_urls,
+            max_rounds=max_rounds,
+            use_cache=use_cache,
+            force_rebuild=force_rebuild,
+            include_adb=False,
+            include_pinterest=include_pinterest,
+            scroll_videos=safe_videos,
+            plan_motion=plan_motion or generate_flow_prompts,
+        )
+    except ToolError:
+        raise
+    except Exception as exc:
+        raise RefCraftToolError(_format_mcp_error(exc)) from None
 
 
 @mcp.tool()
@@ -255,63 +285,54 @@ async def refcraft_prepare_scroll_frames(
         max_frames: Maximum WebP frames per band (default 96).
         max_width: Maximum frame pixel width (default 1280).
     """
-    resolved_video = _resolve_and_check_mcp_path(video_path)
-    resolved_out = _resolve_and_check_mcp_path(out_dir)
-    resolved_title = title.strip() or resolved_video.stem.replace("_", " ").replace("-", " ").strip().title()
+    try:
+        resolved_video = _resolve_and_check_mcp_path(video_path)
+        resolved_out = _resolve_and_check_mcp_path(out_dir)
+        resolved_title = title.strip() or resolved_video.stem.replace("_", " ").replace("-", " ").strip().title()
 
-    band_plan = MotionBandPlan(
-        band_id=band_id,
-        label=label,
-        title=resolved_title,
-        caption=caption,
-        flow_mode="cinematic_broll",
-        flow_prompt=resolved_title,
-        kinetic_beats=[],
-    )
-    if motion_plan_path and motion_plan_path.strip():
-        resolved_plan = _resolve_and_check_mcp_path(motion_plan_path)
-        if resolved_plan.is_file():
-            loaded_plan = MotionPlan.model_validate_json(resolved_plan.read_text(encoding="utf-8"))
-            target_slug = slugify(band_id, max_length=32, context="band")
-            matched = next(
-                (
-                    b
-                    for b in loaded_plan.bands
-                    if b.band_id == band_id or slugify(b.band_id, max_length=32, context="band") == target_slug
-                ),
-                None,
-            )
-            if matched is not None:
-                band_plan = matched
+        band_plan = MotionBandPlan(
+            band_id=band_id,
+            label=label,
+            title=resolved_title,
+            caption=caption,
+            flow_mode="cinematic_broll",
+            flow_prompt=resolved_title,
+            kinetic_beats=[],
+        )
+        if motion_plan_path and motion_plan_path.strip():
+            resolved_plan = _resolve_and_check_mcp_path(motion_plan_path)
+            if resolved_plan.is_file():
+                loaded_plan = MotionPlan.model_validate_json(resolved_plan.read_text(encoding="utf-8"))
+                target_slug = slugify(band_id, max_length=32, context="band")
+                matched = next(
+                    (
+                        b
+                        for b in loaded_plan.bands
+                        if b.band_id == band_id or slugify(b.band_id, max_length=32, context="band") == target_slug
+                    ),
+                    None,
+                )
+                if matched is not None:
+                    band_plan = matched
 
-    manifest = await asyncio.to_thread(
-        extract_scroll_band,
-        resolved_video,
-        band_plan,
-        resolved_out,
-        fps=fps,
-        max_frames=max_frames,
-        max_width=max_width,
-    )
-    manifest_path = resolved_out / "frames" / manifest["band_id"] / "manifest.json"
-    return {
-        **manifest,
-        "manifest_path": _format_output_path(manifest_path),
-    }
-
-
-def _resolve_audit_path(raw_path: str) -> Path:
-    """Resolve a path for live-site auditing (supporting external React/Vite/Next repos or PROJECT_ROOT)."""
-    cleaned = raw_path.strip()
-    if not cleaned:
-        raise ValueError("Path argument cannot be empty.")
-    candidate = Path(cleaned)
-    if candidate.is_absolute():
-        return candidate.resolve()
-    cwd_candidate = (Path.cwd() / candidate).resolve()
-    if cwd_candidate.exists():
-        return cwd_candidate
-    return (PROJECT_ROOT / candidate).resolve()
+        manifest = await asyncio.to_thread(
+            extract_scroll_band,
+            resolved_video,
+            band_plan,
+            resolved_out,
+            fps=fps,
+            max_frames=max_frames,
+            max_width=max_width,
+        )
+        manifest_path = resolved_out / "frames" / manifest["band_id"] / "manifest.json"
+        return {
+            **manifest,
+            "manifest_path": _format_output_path(manifest_path),
+        }
+    except ToolError:
+        raise
+    except Exception as exc:
+        raise RefCraftToolError(_format_mcp_error(exc)) from None
 
 
 @mcp.tool()
@@ -329,15 +350,20 @@ async def refcraft_audit_site(
         out_dir: Output directory where desktop.png, mobile.png, and audit_report.json will be saved.
         ref_dir: Optional directory containing reference PNG screenshots for clone-risk comparison.
     """
-    resolved_spec = _resolve_audit_path(spec_path)
-    resolved_out = Path(out_dir.strip()).resolve() if Path(out_dir.strip()).is_absolute() else (Path.cwd() / out_dir.strip()).resolve()
-    resolved_refs = _resolve_audit_path(ref_dir) if (ref_dir and ref_dir.strip()) else None
-    return await audit_live_site(
-        url=url,
-        spec_path=resolved_spec,
-        out_dir=resolved_out,
-        ref_dir=resolved_refs,
-    )
+    try:
+        resolved_spec = _resolve_and_check_mcp_path(spec_path)
+        resolved_out = _resolve_and_check_mcp_path(out_dir)
+        resolved_refs = _resolve_and_check_mcp_path(ref_dir) if (ref_dir and ref_dir.strip()) else None
+        return await audit_live_site(
+            url=url,
+            spec_path=resolved_spec,
+            out_dir=resolved_out,
+            ref_dir=resolved_refs,
+        )
+    except ToolError:
+        raise
+    except Exception as exc:
+        raise RefCraftToolError(_format_mcp_error(exc)) from None
 
 
 def _configure_stdio_streams() -> None:
