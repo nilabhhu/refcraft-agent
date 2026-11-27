@@ -257,10 +257,15 @@ def audit_palette_contrast(palette: ColorPalette) -> list[CritiqueIssue]:
     return issues
 
 
-def audit_html_slop(html_text: str, spec: DesignSpec | None = None) -> list[CritiqueIssue]:
+def audit_html_slop(
+    html_text: str,
+    spec: DesignSpec | None = None,
+    *,
+    require_tokens_block: bool = True,
+) -> list[CritiqueIssue]:
     """Run static anti-slop copy, gradient, and design-token checks on HTML outputs."""
     issues: list[CritiqueIssue] = []
-    if 'id="refcraft-design-tokens"' not in html_text:
+    if require_tokens_block and 'id="refcraft-design-tokens"' not in html_text:
         issues.append(
             CritiqueIssue(
                 severity="high",

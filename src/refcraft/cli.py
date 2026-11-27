@@ -21,7 +21,13 @@ from refcraft.cache import (
 )
 from refcraft.capture import capture_references
 from refcraft.mcp_server import run_http, run_stdio
-from refcraft.pipeline import inspect_niche_references, run_build_pipeline, run_motion_plan_pipeline
+from refcraft.pipeline import (
+    _default_run_dir,
+    audit_live_site,
+    inspect_niche_references,
+    run_build_pipeline,
+    run_motion_plan_pipeline,
+)
 from refcraft.schemas import TargetFormat
 from refcraft.scroll_frames import MotionBandPlan, MotionPlan, extract_scroll_band
 
@@ -494,6 +500,49 @@ def slice_video_command(
         f"Sliced [bold]{manifest['frame_count']}[/bold] WebP frame(s) ({manifest['width']}x{manifest['height']}) "
         f"into {manifest_path}."
     )
+
+
+@app.command("audit-url")
+def audit_url_command(
+    url: str = typer.Option(..., "--url", help="Live or local dev server URL (e.g. http://localhost:5173)."),
+    spec: Path = typer.Option(..., "--spec", help="Path to synthesized design_spec.json."),
+    refs: Path | None = typer.Option(None, "--refs", help="Optional reference screenshots directory."),
+    out: Path | None = typer.Option(None, "--out", help="Output directory for desktop.png, mobile.png, and audit_report.json."),
+) -> None:
+    """Audit a live/local web app (React/Vite/Next.js) against DesignSpec and RefCraft quality gates."""
+    target_out = out if out is not None else _default_run_dir("web", "live-audit")
+    try:
+        report = asyncio.run(audit_live_site(url=url, spec_path=spec, out_dir=target_out, ref_dir=refs))
+    except Exception as exc:
+        console.print(f"[bold red]RefCraft audit-url failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    summary = Table(title="RefCraft Live Site Audit", show_header=True, header_style="bold")
+    summary.add_column("Field", style="cyan", no_wrap=True)
+    summary.add_column("Value")
+    summary.add_row("URL", str(report["url"]))
+    summary.add_row("Final Score", f"{report['final_score']}/10 (passed={report['passed']})")
+    summary.add_row("Clone Risk", f"{report['clone_risk_score']}/10")
+    summary.add_row("Slop Detected", ", ".join(report.get("slop_detected") or []) or "None")
+    summary.add_row("Screenshots", ", ".join(report.get("screenshot_paths") or []))
+    summary.add_row("Audit Report", str(report["audit_report_path"]))
+    console.print(summary)
+
+    issues = report.get("issues") or []
+    if issues:
+        issues_table = Table(title="Reported Audit Issues", show_header=True, header_style="bold")
+        issues_table.add_column("Severity")
+        issues_table.add_column("Area")
+        issues_table.add_column("Problem")
+        issues_table.add_column("Exact Fix")
+        for issue in issues:
+            issues_table.add_row(
+                str(issue.get("severity", "")),
+                str(issue.get("area", "")),
+                str(issue.get("problem", "")),
+                str(issue.get("exact_fix", "")),
+            )
+        console.print(issues_table)
 
 
 __all__ = ["app"]

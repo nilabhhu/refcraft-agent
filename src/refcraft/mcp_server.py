@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import secrets
+import sys
 from pathlib import Path
 from typing import Any, cast
 
@@ -17,6 +19,7 @@ from refcraft.cache import slugify
 from refcraft.config import PROJECT_ROOT, settings
 from refcraft.pipeline import (
     _format_output_path,
+    audit_live_site,
     inspect_niche_references,
     run_build_pipeline,
     run_motion_plan_pipeline,
@@ -291,8 +294,70 @@ async def refcraft_prepare_scroll_frames(
     }
 
 
+def _resolve_audit_path(raw_path: str) -> Path:
+    """Resolve a path for live-site auditing (supporting external React/Vite/Next repos or PROJECT_ROOT)."""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        raise ValueError("Path argument cannot be empty.")
+    candidate = Path(cleaned)
+    if candidate.is_absolute():
+        return candidate.resolve()
+    cwd_candidate = (Path.cwd() / candidate).resolve()
+    if cwd_candidate.exists():
+        return cwd_candidate
+    return (PROJECT_ROOT / candidate).resolve()
+
+
+@mcp.tool()
+async def refcraft_audit_site(
+    url: str,
+    spec_path: str,
+    out_dir: str,
+    ref_dir: str | None = None,
+) -> dict[str, Any]:
+    """Audit a running React/Vite/Next.js dev server or live URL against DesignSpec and return audit_report.json.
+
+    Args:
+        url: Live or local dev server URL (e.g. 'http://localhost:5173').
+        spec_path: Path to design_spec.json produced by refcraft_inspect_refs.
+        out_dir: Output directory where desktop.png, mobile.png, and audit_report.json will be saved.
+        ref_dir: Optional directory containing reference PNG screenshots for clone-risk comparison.
+    """
+    resolved_spec = _resolve_audit_path(spec_path)
+    resolved_out = Path(out_dir.strip()).resolve() if Path(out_dir.strip()).is_absolute() else (Path.cwd() / out_dir.strip()).resolve()
+    resolved_refs = _resolve_audit_path(ref_dir) if (ref_dir and ref_dir.strip()) else None
+    return await audit_live_site(
+        url=url,
+        spec_path=resolved_spec,
+        out_dir=resolved_out,
+        ref_dir=resolved_refs,
+    )
+
+
+def _configure_stdio_streams() -> None:
+    """Force UTF-8 on stdio streams and ensure all Python logging goes to stderr, never stdout."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+    root_logger = logging.getLogger()
+    for handler in list(root_logger.handlers):
+        if isinstance(handler, logging.StreamHandler) and getattr(handler, "stream", None) is sys.stdout:
+            handler.setStream(sys.stderr)
+    if not root_logger.handlers:
+        stderr_handler = logging.StreamHandler(sys.stderr)
+        stderr_handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+        root_logger.addHandler(stderr_handler)
+        root_logger.setLevel(logging.WARNING)
+
+
 def run_stdio() -> None:
     """Launch the RefCraft MCP server over stdio (entry point for refcraft-mcp)."""
+    _configure_stdio_streams()
     mcp.run(transport="stdio")
 
 
@@ -348,6 +413,7 @@ def run_http(host: str = "127.0.0.1", port: int = 8765) -> None:
 
 __all__ = [
     "mcp",
+    "refcraft_audit_site",
     "refcraft_inspect_refs",
     "refcraft_plan_motion_bands",
     "refcraft_build",
@@ -355,3 +421,7 @@ __all__ = [
     "run_stdio",
     "run_http",
 ]
+
+
+if __name__ == "__main__":
+    run_stdio()

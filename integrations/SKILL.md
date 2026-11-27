@@ -1,40 +1,56 @@
 ---
 name: refcraft
-description: Reference-driven design synthesis and anti-slop generation for Web pages, PDFs, PPTX decks, and Android APK UIs. Use whenever asked to design or generate polished, non-generic visual artifacts grounded in real-world niche references.
+description: Reference-driven design synthesis, live-site auditing, and anti-slop generation for Web pages, React/Vite/Next.js repos, PDFs, PPTX decks, and Android APK UIs. Use whenever asked to design, restyle, audit, or generate polished, non-generic visual artifacts grounded in real-world niche references.
 ---
 
-# RefCraft Skill — Autonomous Zero-Link & Google Flow Orchestration
+# RefCraft Skill — Greenfield & Existing Repo Anti-Slop Orchestration
 
-Use RefCraft whenever the user asks for a high-craft, reference-grounded **Web page (`web`)**, **editorial PDF (`pdf`)**, **widescreen PPTX deck (`ppt`)**, or **Android Compose APK UI (`apk`)** — even when **zero reference URLs or videos are supplied**.
+Use RefCraft whenever the user wants a high-craft, reference-grounded **Web page (`web`)**, **existing React / Vite / Next.js web app**, **editorial PDF (`pdf`)**, **widescreen PPTX deck (`ppt`)**, or **Android Compose APK UI (`apk`)** — even when **zero reference URLs or videos are supplied**.
 
-## Hands-Free 4-Step Autonomous Workflow (Web + Scroll-Scrubbed Google Flow)
+---
 
-When the user triggers `/refcraft` (for a website, launch showcase, or interactive product page) without giving manual URLs:
+## Mode 1: Greenfield Mode (New Standalone Site / PDF / PPTX / APK)
+
+When building a brand-new standalone artifact from scratch:
 
 1. **Discover & Synthesize References (`refcraft_inspect_refs`)** — Do NOT ask the user for URLs:
    - Leave `urls=None` and `include_pinterest=true`.
-   - RefCraft automatically searches and captures **2 curated live design sites** + **1–2 public Pinterest moodboard pins**, producing `design_spec.json` and `SOURCES.md` while enforcing `is_public_http_url` SSRF guards and anti-cloning trait decomposition.
-   - Parameters: `target_format="web"`, `niche`, `use_cache=true`, `include_pinterest=true`.
+   - RefCraft searches and captures **2 curated live design sites** + **1–2 public Pinterest moodboard pins**, producing `design_spec.json` and `SOURCES.md` while enforcing `is_public_http_url` SSRF guards and anti-cloning trait decomposition.
+   - Parameters: `target_format="web" | "pdf" | "ppt" | "apk"`, `niche`, `use_cache=true`, `include_pinterest=true`.
 
-2. **Plan Google Flow & Kinetic Typography Bands (`refcraft_plan_motion_bands`)**:
-   - Generates `motion_plan.json` + `flow_prompts.md` matched to `design_spec.json` (`palette` lighting warmth + `typography` voice).
-   - Plans 1–4 bands combining **`cinematic_broll`** (smooth 6–8s continuous studio motion) and at least one **`kinetic_typography_3d`** prompt, plus 3 scroll-synced `kinetic_beats` per band (`slide_up_mask`, `horizontal_parallax`, `scale_focus`, `split_reveal`).
+2. *(Optional for Web Scroll-Scrubbed Google Flow)* **Plan & Slice Motion (`refcraft_plan_motion_bands` -> `refcraft_prepare_scroll_frames`)**:
+   - Call `refcraft_plan_motion_bands` -> writes `motion_plan.json` + `flow_prompts.md` (`cinematic_broll` + `kinetic_typography_3d` + 3 `kinetic_beats` per band).
+   - Generate `.mp4` clips in Google Flow, then call `refcraft_prepare_scroll_frames` with `motion_plan_path` set.
 
-3. **Generate Clips in Google Flow & Slice into WebP Frames (`refcraft_prepare_scroll_frames`)**:
-   - Open **Google Flow** using browser automation, generate each `.mp4` clip using the exact `flow_prompt` entries in `motion_plan.json`, and download them locally inside `<PATH_TO_REFCRAFT>/outputs/clips/` (e.g., `band-01.mp4`, `band-02.mp4`).
-   - Call `refcraft_prepare_scroll_frames` for each downloaded clip with `motion_plan_path` set so FFmpeg slices progressive `.webp` frames (`frames/<band_id>/frame_%04d.webp`) and bundles `kinetic_beats` into each band's `manifest.json`.
-   - *(If browser video generation is temporarily unavailable in the current environment, proceed cleanly to Step 4 using `urls=None` or tell the user only the missing clip download step.)*
+3. **Build & Visual Self-Critique (`refcraft_build`)**:
+   - Call `refcraft_build` (passing `scroll_videos` if sliced, `urls=None`).
+   - RefCraft writes token-locked output, runs zero-token DOM/box-slop/contrast gates + VLM critique, and iterates until passing.
 
-4. **Build, Inject Scroll Canvases & Visual Self-Critique (`refcraft_build`)**:
-   - Call `refcraft_build` with `scroll_videos` pointing to the sliced `manifest.json` files (or raw `.mp4` paths) and `urls=None`.
-   - RefCraft generates token-locked HTML, injects interleaved sticky `<canvas>` bands with 60fps GPU-composited scroll-synced kinetic moving text, `SCROLL TO EXPLORE 0%–100%`, `▶ Auto Loop`, bottom-left synced card, and `@media (prefers-reduced-motion: reduce)` fallback, then verifies quality & `clone_risk_score` via the multimodal critic loop.
+---
 
-*(For `pdf`, `ppt`, or `apk`, Step 1 + Step 4 (`refcraft_build`) run directly without video bands.)*
+## Mode 2: Existing Repo Mode (React / Vite / Next.js Apps)
+
+When editing or redesigning an **existing React, Vite, or Next.js codebase** (instead of generating a standalone `index.html`):
+
+1. **Discover & Lock Tokens (`refcraft_inspect_refs`)**:
+   - Call `refcraft_inspect_refs(target_format="web", niche=..., include_pinterest=true)` to generate `design_spec.json` and `SOURCES.md` (save or copy `design_spec.json` inside your repo's `.refcraft/` or `outputs/` folder).
+2. **Edit Existing Components Using `design_spec.json`**:
+   - Apply the `DesignSpec` palette (`bg`, `surface`, `surface_alt`, `ink`, `muted`, `accent`, `accent_ink`, `border`), typography (`display_font`, `body_font`, `mono_font`), spacing rhythm, and `anti_slop_rules` (borderless horizontal tab strips, open hairline-divided rows, natural human copy — zero boxy CRUD card grids or bordered filter-button rows) directly into the repo's CSS/Tailwind theme and React components.
+3. **Start the App Dev Server & Run Live Audit (`refcraft_audit_site`)**:
+   - Start the local dev server (e.g., `http://localhost:5173` or `http://localhost:3000`).
+   - Call `refcraft_audit_site(url="http://localhost:5173", spec_path=".../design_spec.json", out_dir=".../refcraft_audit", ref_dir=...)`.
+   - RefCraft captures `desktop.png` (`1440x900`) + `mobile.png` (`390x844`), runs `quality_gate.py` (WCAG contrast, overflow, DOM box-slop, copy-slop) + `critic.py` (VLM critique + clone-risk audit), and writes `audit_report.json`.
+4. **Fix & Re-Audit Until Passing (`passed == true`)**:
+   - Fix every reported `CritiqueIssue` or high `clone_risk_score` in the React/Vite/Next.js components and re-run `refcraft_audit_site` until `passed == true`.
+   - Always report `final_score` and `clone_risk_score` (plus `audit_report_path`) in the final summary.
+
+---
 
 ## CLI Fallback (Windows PowerShell)
 
 ```powershell
 <PATH_TO_REFCRAFT>\.venv\Scripts\refcraft.exe inspect-refs --format web --niche "architectural acoustic studio" --include-pinterest
+<PATH_TO_REFCRAFT>\.venv\Scripts\refcraft.exe audit-url --url "http://localhost:5173" --spec "design_spec.json" --out "outputs\live_audit"
 <PATH_TO_REFCRAFT>\.venv\Scripts\refcraft.exe plan-motion --niche "architectural acoustic studio" --prompt "Editorial studio showcase with live NRC telemetry" --bands 3
 <PATH_TO_REFCRAFT>\.venv\Scripts\refcraft.exe slice-video --video "outputs\clips\band-01.mp4" --out "outputs\scroll_pack" --band-id "band-01" --plan-json "outputs\...\motion_plan.json"
 <PATH_TO_REFCRAFT>\.venv\Scripts\refcraft.exe build --format web --niche "architectural acoustic studio" --prompt "Build an editorial studio landing page with real acoustic metrics." --plan-motion --scroll-video "outputs\scroll_pack\frames\band-01\manifest.json"
@@ -44,5 +60,5 @@ Pass `--no-pinterest` to restrict autonomous discovery strictly to editorial all
 
 ## Quality & Reporting Expectations
 
-- Always surface `artifact_path`, `design_spec_path`, `sources_path`, `reference_urls`, `clone_risk_score`, `final_score`, and `passed` status to the user.
-- Never replace synthesized `DesignSpec` palette/font tokens with generic purple gradients, 3-column emoji icon grids, or placeholder copy.
+- Always surface `final_score`, `clone_risk_score`, `passed`, and `artifact_path` / `audit_report_path` to the user.
+- Never replace synthesized `DesignSpec` palette/font tokens with generic purple gradients, boxy CRUD card grids, bordered filter bars, or placeholder copy.

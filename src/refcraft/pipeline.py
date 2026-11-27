@@ -11,14 +11,22 @@ from typing import Any
 
 from google import genai
 
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
+
 from refcraft.builders import build_apk, build_pdf, build_ppt, build_web
 from refcraft.builders.base import redact_sensitive_text
 from refcraft.cache import get_cache_dir, get_pinned_dir, load_cached_refs, load_pinned_refs, save_cached_refs, slugify
 from refcraft.capture import capture_local_apk_screen, capture_references
 from refcraft.config import PROJECT_ROOT, settings
 from refcraft.critic import critique_output, render_artifact_to_pngs
-from refcraft.quality_gate import run_deterministic_quality_gate
-from refcraft.schemas import CritiqueResult, DesignSpec, ExtractedStyles, TargetFormat
+from refcraft.quality_gate import (
+    _DOM_BOX_SLOP_JS,
+    _box_slop_issues_from_metrics,
+    audit_html_slop,
+    audit_palette_contrast,
+    run_deterministic_quality_gate,
+)
+from refcraft.schemas import CritiqueIssue, CritiqueResult, DesignSpec, ExtractedStyles, TargetFormat
 from refcraft.scroll_frames import (
     MotionBandPlan,
     MotionPlan,
@@ -463,7 +471,162 @@ async def run_build_pipeline(
     return report
 
 
+async def audit_live_site(
+    url: str,
+    spec_path: Path,
+    out_dir: Path,
+    ref_dir: Path | None = None,
+    *,
+    client: genai.Client | None = None,
+) -> dict[str, Any]:
+    """Audit a running live/local web app (e.g. React/Vite/Next dev server) against DesignSpec."""
+    clean_url = url.strip()
+    if not clean_url.lower().startswith(("http://", "https://")):
+        raise ValueError(f"url must start with http:// or https://, got {url!r}")
+
+    resolved_spec = Path(spec_path)
+    if not resolved_spec.is_file():
+        raise FileNotFoundError(f"DesignSpec JSON not found: {resolved_spec}")
+    spec = DesignSpec.model_validate_json(resolved_spec.read_text(encoding="utf-8"))
+
+    resolved_out = Path(out_dir)
+    resolved_out.mkdir(parents=True, exist_ok=True)
+    desktop_png = resolved_out / "desktop.png"
+    mobile_png = resolved_out / "mobile.png"
+
+    det_issues: list[CritiqueIssue] = audit_palette_contrast(spec.palette)
+    rendered_html = ""
+    telemetry: dict[str, Any] = {}
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            for label, vp, shot_path in (
+                ("desktop", {"width": 1440, "height": 900}, desktop_png),
+                ("mobile", {"width": 390, "height": 844}, mobile_png),
+            ):
+                context = await browser.new_context(viewport=vp, device_scale_factor=1)
+                try:
+                    page = await context.new_page()
+                    try:
+                        await page.goto(clean_url, wait_until="networkidle", timeout=15000)
+                    except PlaywrightTimeoutError:
+                        logger.warning("networkidle timed out auditing %s (%s); using domcontentloaded", clean_url, label)
+                        if page.url == "about:blank":
+                            await page.goto(clean_url, wait_until="domcontentloaded", timeout=10000)
+                        else:
+                            await page.wait_for_load_state("domcontentloaded", timeout=5000)
+
+                    await page.evaluate(
+                        "() => Promise.race([document.fonts ? document.fonts.ready : Promise.resolve(), "
+                        "new Promise(r => setTimeout(r, 2000))])"
+                    )
+                    await page.wait_for_timeout(250)
+                    await page.screenshot(path=str(shot_path), full_page=False, animations="disabled")
+
+                    metrics = await page.evaluate(
+                        """() => {
+                            const doc = document.documentElement;
+                            const bodyText = (document.body?.innerText || "").trim();
+                            const brokenImgs = Array.from(document.querySelectorAll("img"))
+                                .filter((img) => img.complete && img.naturalWidth === 0).length;
+                            return {
+                                scrollWidth: doc.scrollWidth,
+                                clientWidth: doc.clientWidth,
+                                textLen: bodyText.length,
+                                brokenImgs,
+                            };
+                        }"""
+                    )
+                    vp_telemetry: dict[str, Any] = dict(metrics)
+
+                    if metrics["scrollWidth"] > metrics["clientWidth"] + 4:
+                        det_issues.append(
+                            CritiqueIssue(
+                                severity="high",
+                                area=f"Viewport {vp['width']}px layout",
+                                problem=(
+                                    f"Horizontal overflow at {vp['width']}px viewport "
+                                    f"(scrollWidth={metrics['scrollWidth']} > clientWidth={metrics['clientWidth']})."
+                                ),
+                                exact_fix=(
+                                    f"Ensure all grids, code blocks, and tables wrap or fit within "
+                                    f"{vp['width']}px without exceeding 100% width."
+                                ),
+                            )
+                        )
+                    if metrics["brokenImgs"] > 0:
+                        det_issues.append(
+                            CritiqueIssue(
+                                severity="high",
+                                area="Broken media",
+                                problem=f"{metrics['brokenImgs']} broken <img> element(s) failed to load.",
+                                exact_fix="Fix broken image URLs or replace with verified local assets / inline SVGs.",
+                            )
+                        )
+                    if metrics["textLen"] < 10:
+                        det_issues.append(
+                            CritiqueIssue(
+                                severity="high",
+                                area="Empty render",
+                                problem=f"Rendered page text is unexpectedly empty ({metrics['textLen']} chars).",
+                                exact_fix="Verify the dev server rendered app content cleanly.",
+                            )
+                        )
+
+                    if label == "desktop":
+                        rendered_html = await page.content()
+                        box_metrics = await page.evaluate(_DOM_BOX_SLOP_JS)
+                        vp_telemetry.update(box_metrics)
+                        det_issues.extend(_box_slop_issues_from_metrics(box_metrics))
+
+                    telemetry[label] = vp_telemetry
+                finally:
+                    await context.close()
+        finally:
+            await browser.close()
+
+    if rendered_html:
+        det_issues.extend(audit_html_slop(rendered_html, spec, require_tokens_block=False))
+
+    refs: list[ExtractedStyles] = []
+    if ref_dir is not None and Path(ref_dir).is_dir():
+        ref_pngs = sorted(p for p in Path(ref_dir).rglob("*.png") if p.is_file())[:3]
+        for idx, png in enumerate(ref_pngs):
+            ref_url = spec.reference_urls[idx] if idx < len(spec.reference_urls) else f"ref://{png.name}"
+            refs.append(ExtractedStyles(url=ref_url, title=png.stem, screenshot_paths=[png.resolve().as_posix()]))
+
+    critique = await asyncio.to_thread(
+        critique_output,
+        [desktop_png, mobile_png],
+        refs,
+        spec,
+        f"Live site audit for {clean_url} ({spec.niche})",
+        client=client,
+        deterministic_issues=det_issues,
+    )
+
+    audit_report_path = resolved_out / "audit_report.json"
+    payload: dict[str, Any] = {
+        "url": clean_url,
+        "spec_path": _format_output_path(resolved_spec),
+        "audit_report_path": _format_output_path(audit_report_path),
+        "final_score": critique.score,
+        "clone_risk_score": critique.clone_risk_score,
+        "clone_flags": list(critique.clone_flags),
+        "passed": critique.passed,
+        "slop_detected": list(critique.slop_detected),
+        "issues": [issue.model_dump() for issue in critique.issues],
+        "summary": critique.summary,
+        "screenshot_paths": [_format_output_path(desktop_png), _format_output_path(mobile_png)],
+        "telemetry": telemetry,
+    }
+    audit_report_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return payload
+
+
 __all__ = [
+    "audit_live_site",
     "inspect_niche_references",
     "run_build_pipeline",
     "run_motion_plan_pipeline",

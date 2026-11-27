@@ -67,10 +67,10 @@ def load_settings(env_file: Path | None = None) -> Settings:
     else:
         cwd_env = Path.cwd() / ".env"
         root_env = PROJECT_ROOT / ".env"
-        if cwd_env.exists():
-            load_dotenv(dotenv_path=cwd_env, override=False)
-        if root_env.exists() and root_env.resolve() != cwd_env.resolve():
+        if root_env.exists():
             load_dotenv(dotenv_path=root_env, override=False)
+        if cwd_env.exists() and cwd_env.resolve() != root_env.resolve():
+            load_dotenv(dotenv_path=cwd_env, override=False)
         env_source = os.environ
 
     return Settings(
